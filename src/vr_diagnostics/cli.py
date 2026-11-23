@@ -63,6 +63,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     compare = subparsers.add_parser("compare", help="compare two diagnosis sessions")
     compare.add_argument("first", type=Path)
     compare.add_argument("second", type=Path)
+    subparsers.add_parser("gui", help="open the desktop interface")
     config = subparsers.add_parser("config", help="view and change local settings")
     config_commands = config.add_subparsers(dest="config_command", required=True)
     config_commands.add_parser("show", help="show current settings")
@@ -87,6 +88,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             print(render_report(analyze(args.session)) if args.command == "report"
                   else render_compare(analyze(args.first), analyze(args.second)))
+        elif args.command == "gui":
+            try:
+                from .gui import run_gui
+            except ImportError as error:
+                print(f"{parser.prog}: GUI unavailable ({error}). Install vr-diagnostics[gui].", file=sys.stderr)
+                return 1
+            return run_gui(args.config)
         elif args.command == "config":
             _config(args)
         else:
