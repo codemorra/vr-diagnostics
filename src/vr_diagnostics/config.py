@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
 import tomllib
 
@@ -63,8 +64,6 @@ class Settings:
             ):
                 raise ValueError(f"Invalid value for {key}: {value!r}")
         if values.get("network_usb_id"):
-            import re
-
             if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{4}", values["network_usb_id"]):
                 raise ValueError("network_usb_id must use the format vendor:product")
         return cls(**values)
