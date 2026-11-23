@@ -140,6 +140,8 @@ def record(settings: Settings, *, session_id: str | None = None, status: bool = 
                 latest.update(result.entries)
             metadata = {
                 "application_version": version("vr-diagnostics"),
+                **{f"{name}_interval": getattr(settings, f"{name}_interval")
+                   for name in ("frame", "network", "wireless", "gpu", "memory", "log")},
                 "system": _system_metadata(),
                 "steamvr": latest.get("steamvr", steam.initial_metadata()),
                 "gpus": [gpu.metadata() for gpu in gpus()],

@@ -74,7 +74,8 @@ def split_timestamp(line: str) -> tuple[str | None, str]:
 
 def parse_steam_log(line: str, source: str) -> dict | None:
     stamp, message = split_timestamp(line)
-    core = {"source": source, "source_timestamp": stamp}
+    precision = 1.0 if stamp and "." not in stamp else 0.0
+    core = {"source": source, "source_timestamp": stamp, "time_precision_seconds": precision}
     counters = {INDICATOR_NAMES[name.lower()]: int(value)
                 for name, value in INDICATOR_PATTERN.findall(message)}
     if counters:

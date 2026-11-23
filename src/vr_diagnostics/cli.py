@@ -58,6 +58,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     capture.add_argument("--gpu", help="override the configured DRM card or PCI address")
     capture.add_argument("--steamvr-dir", help="override the SteamVR installation directory")
     capture.add_argument("--session-id", type=_parse_session_id, help=argparse.SUPPRESS)
+    report = subparsers.add_parser("report", help="summarize a diagnosis session")
+    report.add_argument("session", type=Path)
+    compare = subparsers.add_parser("compare", help="compare two diagnosis sessions")
+    compare.add_argument("first", type=Path)
+    compare.add_argument("second", type=Path)
     config = subparsers.add_parser("config", help="view and change local settings")
     config_commands = config.add_subparsers(dest="config_command", required=True)
     config_commands.add_parser("show", help="show current settings")
@@ -76,6 +81,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if value is not None:
                     values[key] = value
             record(Settings.from_values(values), session_id=args.session_id)
+        elif args.command in ("report", "compare"):
+            from .analysis import analyze
+            from .presentation import render_compare, render_report
+
+            print(render_report(analyze(args.session)) if args.command == "report"
+                  else render_compare(analyze(args.first), analyze(args.second)))
         elif args.command == "config":
             _config(args)
         else:
