@@ -50,3 +50,69 @@ def test_report_correlates_explicit_windows_and_ignores_late_source_observation(
     series, events = timeline(session.path, report)
     assert series["Adapter TX (Mbps)"] == [(3, 20)]
     assert (1.5, 1.5, "Frame: GPU over budget", "frame_anomaly") in events
+
+
+def test_frame_statistics_separate_phases_and_plot_missing_samples(tmp_path):
+    from math import isnan
+
+    from vr_diagnostics.analysis import FRAME_KEYS
+
+    session = Session(tmp_path, {}, sync_interval=300, started=(0, "2026-01-01T00:00:00+00:00"))
+
+    def frames(at, phase, value):
+        session.write("frames", {
+            "phase": phase, "count": 1, "consecutive_frames": 1, "duration_seconds": 0.01,
+            "previous_frame_scanouts": int(phase == "waiting"),
+            "metrics": {"gpu_ms": {"count": 1, "sum": value, "min": value, "max": value,
+                                   "bins": {int(value * 4): 1}, "max_offset_seconds": -0.2}},
+            "start_offset_seconds": -0.25, "end_offset_seconds": -0.1,
+        }, at=at)
+
+    session.write("vr_phase", {"phase": "waiting"}, at=0)
+    frames(1, "waiting", 56)
+    session.write("vr_phase", {"phase": "active_application"}, at=2)
+    frames(3, "active_application", 112.327)
+    session.write("vr_phase", {"phase": "active_streaming"}, at=4)
+    frames(5, "active_streaming", 36.6)
+    session.write("gpu", {"available": True, "video_percent": 88}, at=5)
+    session.write("gpu", {"available": False}, at=5.5)
+    session.write("gpu", {"available": True, "video_percent": 77}, at=6)
+    session.write("session_ended", {}, at=6)
+    session.close()
+
+    report = analyze(session.path)
+    metric = FRAME_KEYS["gpu_ms"]
+    assert report.metrics[metric].count == 2
+    assert report.metrics[metric].maximum == 112.327
+    assert report.phase_metrics["waiting"][metric].maximum == 56
+    assert report.phase_counts["waiting"]["previous_frame_scanouts"] == 1
+    assert report.phase_times["active_application"] == 2
+    assert report.phase_times["active_streaming"] == 2
+    series, _ = timeline(session.path, report)
+    assert (2.8, 112.327) in series[metric]
+    video = series["Combined video-engine utilization (%)"]
+    assert video[0] == (5, 88) and video[-1] == (6, 77)
+    assert isnan(video[1][1])
+
+
+def test_legacy_session_preserves_peak_and_exposes_unverified_aggregates(tmp_path):
+    session = Session(tmp_path, {"schema_version": 1}, sync_interval=300,
+                      started=(0, "2026-01-01T00:00:00+00:00"))
+    session.write("frames", {
+        "count": 2, "duration_seconds": 0, "dropped": 5,
+        "metrics": {"gpu_ms": {"count": 2, "sum": 113.327, "min": 1, "max": 112.327, "bins": {4: 1, 400: 1}}},
+    }, at=1)
+    spike = {"frame_index": 13669, "gpu_ms": 112.327, "dropped": 1, "timing_basis": "estimated_from_poll"}
+    session.write("frame_anomaly", {**spike, "offset_seconds": -0.1}, at=1)
+    session.write("frame_anomaly", {**spike, "offset_seconds": -0.2}, at=1.2)
+    session.write("session_ended", {}, at=2)
+    session.close()
+
+    report = analyze(session.path)
+    assert report.phase_counts["unknown"]["previous_frame_scanouts"] == 5
+    assert report.events["frame_anomaly"] == 1
+    assert report.biggest_frames[0][1]["gpu_ms"] == 112.327
+    assert "aggregates may contain duplicates" in render_report(report)
+    series, events = timeline(session.path, report)
+    assert len(events) == 1
+    assert series["OpenVR total render GPU time (ms)"] == [(0.9, 112.327)]

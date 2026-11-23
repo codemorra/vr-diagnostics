@@ -1,6 +1,5 @@
 """Incremental and privacy-filtered SteamVR and kernel log sources."""
 
-from collections import Counter, OrderedDict
 from datetime import UTC, datetime
 import json
 import os
@@ -8,6 +7,7 @@ from pathlib import Path
 import re
 import time
 
+from ..steam_events import SteamEventDuplicates
 from .linux import command
 from .steamvr import discover
 
@@ -76,6 +76,10 @@ def parse_steam_log(line: str, source: str) -> dict | None:
     stamp, message = split_timestamp(line)
     precision = 1.0 if stamp and "." not in stamp else 0.0
     core = {"source": source, "source_timestamp": stamp, "time_precision_seconds": precision}
+    if source == "driver_vrlink":
+        connection = re.search(r"\bConnection (active|inactive) at \d+(?:\.\d+)?\s*$", message)
+        if connection:
+            return {**core, "kind": f"vrlink_connection_{connection[1]}"}
     counters = {INDICATOR_NAMES[name.lower()]: int(value)
                 for name, value in INDICATOR_PATTERN.findall(message)}
     if counters:
@@ -184,8 +188,9 @@ class SteamLogs:
         self.override = override
         self.directory = discover(override).logs
         self.tails = self._tails()
-        self.seen = OrderedDict()
+        self.duplicates = SteamEventDuplicates()
         self.status = None
+        self.connection = None
 
     def _tails(self) -> dict:
         if self.directory is None:
@@ -209,26 +214,21 @@ class SteamLogs:
                 data = parse_steam_log(line, source)
                 if data is None:
                     continue
-                if data["source_timestamp"]:
-                    key = json.dumps({k: v for k, v in data.items() if k != "source"}, sort_keys=True)
-                    expires, counts = self.seen.get(key, (now + 5, Counter()))
-                    if expires < now:
-                        counts = Counter()
-                    counts[source] += 1
-                    self.seen[key] = now + 5, counts
-                    self.seen.move_to_end(key)
-                    if any(count >= counts[source] for origin, count in counts.items() if origin != source):
-                        continue
+                if data["kind"] in {"vrlink_connection_active", "vrlink_connection_inactive"}:
+                    self.connection = now, data["kind"] == "vrlink_connection_active"
+                if self.duplicates.duplicate(data, now):
+                    continue
                 events.append(("steamvr_event", data))
         available = tuple(source for source, tail in self.tails.items() if tail.stream)
+        if "driver_vrlink" not in available:
+            self.connection = None
         if available != self.status:
             self.status = available
             events.insert(0, ("steamvr_logs", {"available": bool(available), "sources": list(available)}))
-        while self.seen and (len(self.seen) > 2048 or next(iter(self.seen.values()))[0] < now):
-            self.seen.popitem(last=False)
         return events
 
     def close(self):
+        self.connection = None
         for tail in self.tails.values():
             tail.close()
 

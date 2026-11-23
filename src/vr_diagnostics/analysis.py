@@ -1,20 +1,21 @@
 """Streaming session statistics, time-window correlations and plot data."""
 
 from bisect import bisect_left, bisect_right
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime
 import math
 from pathlib import Path
 
 from .session import SCHEMA_VERSION, records
+from .steam_events import SteamEventDuplicates
 
 
 GIB = 2**30
 FRAME_KEYS = {
-    "gpu_ms": "Total GPU frametime (ms)",
+    "gpu_ms": "OpenVR total render GPU time (ms)",
     "compositor_gpu_ms": "Compositor GPU time (ms)",
-    "compositor_cpu_ms": "Compositor CPU time (ms)",
+    "compositor_cpu_ms": "Compositor CPU submission (ms)",
     "client_interval_ms": "Client frame interval (ms)",
     "present_block_ms": "Compositor present block (ms)",
 }
@@ -27,12 +28,12 @@ METRICS = {
         "tx_phy_mbps": ("WLAN TX PHY (Mbps)", 1), "rx_phy_mbps": ("WLAN RX PHY (Mbps)", 1),
     },
     "gpu": {
-        "gpu_percent": ("GPU utilization (%)", 1), "video_percent": ("Video engine utilization (%)", 1),
+        "gpu_percent": ("GPU utilization (%)", 1), "video_percent": ("Combined video-engine utilization (%)", 1),
         "encode_percent": ("Encode utilization (%)", 1), "decode_percent": ("Decode utilization (%)", 1),
         "vram_used_bytes": ("VRAM used (GiB)", GIB),
         "vram_available_bytes": ("VRAM available (GiB)", GIB),
         "gpu_clock_mhz": ("GPU clock (MHz)", 1), "memory_clock_mhz": ("Memory clock (MHz)", 1),
-        "temperature_c": ("GPU temperature (°C)", 1), "power_w": ("GPU power (W)", 1),
+        "temperature_c": ("GPU temperature (°C)", 1), "power_w": ("Reported device power (W)", 1),
     },
     "memory": {
         "ram_used_bytes": ("RAM used (GiB)", GIB), "ram_available_bytes": ("RAM available (GiB)", GIB),
@@ -40,6 +41,23 @@ METRICS = {
     },
 }
 SOURCE_EVENTS = {"steamvr", "frame_status", "steamvr_logs", "kernel_logs", "gpu", "network", "wireless", "memory"}
+PHASE_NAMES = {
+    "active_application": "Active VR application",
+    "active_streaming": "Active Steam Link connection",
+    "compositor_only": "Compositor running, activity unconfirmed",
+    "waiting": "Initializing / waiting",
+    "unavailable": "SteamVR unavailable",
+    "interrupted": "Runtime / headset interrupted",
+    "unknown": "Activity unknown",
+}
+ACTIVE_PHASES = {"active_application", "active_streaming"}
+FRAME_COUNTS = ("count", "missed_indices", "previous_frame_scanouts", "extra_presentations",
+                "reprojection", "mis_presentations", "over_budget", "compositor_cpu_over_budget",
+                "flagged_frames", "detailed_frames")
+LEGACY_FRAME_KEYS = {"previous_frame_scanouts": "dropped", "extra_presentations": "repeated",
+                     "mis_presentations": "late"}
+LEGACY_GAP_KINDS = {"compositor_clock_reset": "legacy_history_regression",
+                    "frame_index_gap": "legacy_index_discontinuity"}
 DIAGNOSTIC_EVENTS = {"frame_anomaly", "frame_gap", "steamvr_event", "network_event",
                      "kernel_event", "memory_event", "source_error", "marker"}
 
@@ -148,13 +166,18 @@ class Report:
     coverage: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
     events: Counter = field(default_factory=Counter)
     frame_counts: Counter = field(default_factory=Counter)
+    phase_counts: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
+    phase_metrics: dict[str, dict[str, Distribution]] = field(default_factory=lambda: defaultdict(dict))
+    phase_times: Counter = field(default_factory=Counter)
+    gpu_sources: dict[str, set] = field(default_factory=lambda: defaultdict(set))
     network_counts: Counter = field(default_factory=Counter)
     network_types: set[str] = field(default_factory=set)
     network_bands: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
     process_changes: dict = field(default_factory=dict)
     memory_endpoints: dict = field(default_factory=dict)
     correlations: Counter = field(default_factory=Counter)
-    busiest_windows: list[tuple[int, int]] = field(default_factory=list)
+    phase_correlations: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
+    phase_windows: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
     biggest_frames: list[tuple[float, dict]] = field(default_factory=list)
 
 
@@ -201,7 +224,9 @@ def event_label(record: dict) -> str:
         tags = [label for condition, label in (
             (data.get("over_budget"), "GPU over budget"), (data.get("reprojected"), "reprojected"),
             (data.get("compositor_cpu_over_budget"), "compositor CPU over budget"),
-            (data.get("dropped"), "dropped"), (data.get("mis_presented"), "late"),
+            (data.get("previous_frame_scanouts", data.get("dropped")), "previous frame scanned out again"),
+            (data.get("mis_presentations", data.get("mis_presented")), "mis-presented"),
+            (data.get("motion_smoothing"), "motion smoothing"),
         ) if condition]
         return "Frame: " + (", ".join(tags) if tags else "timing spike")
     return data.get("kind", data.get("source", event)).replace("_", " ")
@@ -256,13 +281,47 @@ def _correlation_ranges(report: Report, record: dict, window: tuple | None,
     return at, data
 
 
+def _validated_records(stream, schema: int):
+    if schema != 1:
+        yield from stream
+        return
+    log_duplicates = SteamEventDuplicates()
+    frames = deque(maxlen=2048)
+    for row in stream:
+        event, data, at = row["event"], row["data"], row["elapsed_seconds"]
+        if event == "steamvr_event" and log_duplicates.duplicate(data, at):
+            continue
+        if event == "frame_gap" and data.get("kind") in LEGACY_GAP_KINDS:
+            row = {**row, "data": {**data, "kind": LEGACY_GAP_KINDS[data["kind"]]}}
+        if event == "frame_anomaly" and data.get("frame_index") is not None:
+            while frames and at - frames[0][0] > 5:
+                frames.popleft()
+            signature = {key: value for key, value in data.items() if key not in ("offset_seconds", "timing_basis")}
+            if any(previous == signature for _, previous in frames):
+                continue
+            frames.append((at, signature))
+        yield row
+
+
+def _add_frame_metrics(metrics, data):
+    duration = data["duration_seconds"]
+    if duration > 0:
+        stats = metrics.setdefault("Compositor frame cadence (FPS)", Distribution(weighted=True))
+        stats.add(data["consecutive_frames"] / duration, duration)
+    for key, aggregate in data["metrics"].items():
+        if key in FRAME_KEYS and aggregate["count"] > 0:
+            stats = metrics.setdefault(FRAME_KEYS[key], Distribution())
+            stats.merge_frames(aggregate, data.get("bin_width_ms", 0.25))
+
+
 def analyze(path: Path) -> Report:
     """Read a session into bounded metric distributions and correlate events."""
     stream = records(path)
     header = next(stream, None)
     if not header or header["event"] != "session_started":
         raise ValueError("Session start record is missing")
-    if header["data"].get("schema_version") != SCHEMA_VERSION:
+    schema = header["data"].get("schema_version")
+    if schema not in (1, SCHEMA_VERSION):
         raise ValueError(f"Unsupported session schema: {header['data'].get('schema_version')}")
     report = Report(path, header["timestamp"], header["data"])
     start = _source_timestamp(report.started)
@@ -275,10 +334,16 @@ def analyze(path: Path) -> Report:
     ranges = defaultdict(list)
     previous_gpu = None
     last_event = "session_started"
-    for row in stream:
+    phase, phase_start = "unknown", 0.0
+    for row in _validated_records(stream, schema):
         event, data = row["event"], row["data"]
         report.duration = max(report.duration, row["elapsed_seconds"])
         last_event = event
+        if event == "vr_phase":
+            at = row["elapsed_seconds"]
+            report.phase_times[phase] += max(0, at - phase_start)
+            phase = data["phase"]
+            phase_start = at
         if event in SOURCE_EVENTS and isinstance(data.get("available"), bool):
             report.sources[event].add(data["available"])
             if event in {"gpu", "memory", "wireless"}:
@@ -290,23 +355,23 @@ def analyze(path: Path) -> Report:
             _remember(report.steam, data)
         if event == "gpu":
             _remember(report.gpu_devices, data.get("device"))
+            for metric, source in data.get("metric_sources", {}).items():
+                report.gpu_sources[metric].add(source)
         if event in DIAGNOSTIC_EVENTS:
             report.events[data.get("kind") or event] += 1
             if event == "steamvr_event":
                 for indicator in data.get("counters", {}):
                     report.events[f"reports mentioning {indicator}"] += 1
         if event == "frames":
-            for name in ("count", "missed_indices", "dropped", "repeated", "reprojection", "late", "over_budget",
-                         "compositor_cpu_over_budget", "flagged_frames", "detailed_frames"):
-                report.frame_counts[name] += data.get(name, 0)
-            duration = data["duration_seconds"]
-            if duration > 0:
-                stats = report.metrics.setdefault("Compositor frame cadence (FPS)", Distribution(weighted=True))
-                stats.add(data["consecutive_frames"] / duration, duration)
-            for key, aggregate in data["metrics"].items():
-                if key in FRAME_KEYS:
-                    stats = report.metrics.setdefault(FRAME_KEYS[key], Distribution())
-                    stats.merge_frames(aggregate, data.get("bin_width_ms", 0.25))
+            frame_phase = data.get("phase", "unknown") if schema != 1 else "unknown"
+            phase_counts = report.phase_counts[frame_phase]
+            for name in FRAME_COUNTS:
+                count = data.get(name, data.get(LEGACY_FRAME_KEYS.get(name), 0))
+                phase_counts[name] += count
+                report.frame_counts[name] += count
+            _add_frame_metrics(report.phase_metrics[frame_phase], data)
+            if frame_phase in ACTIVE_PHASES or schema == 1:
+                _add_frame_metrics(report.metrics, data)
         if event == "network":
             if data.get("adapter_type"):
                 report.network_types.add(data["adapter_type"])
@@ -336,6 +401,7 @@ def analyze(path: Path) -> Report:
                             report.process_changes[key] = change
                         change.add(value)
         previous_gpu = _correlation_ranges(report, row, event_window(row, start), ranges, previous_gpu)
+    report.phase_times[phase] += max(0, report.duration - phase_start)
     report.finished = last_event == "session_ended"
     _analyze_anomalous_frames(path, start, report, ranges)
     return report
@@ -344,48 +410,83 @@ def analyze(path: Path) -> Report:
 def _analyze_anomalous_frames(path: Path, start: float | None, report: Report, ranges: dict) -> None:
     if not report.events["frame_anomaly"]:
         return
-    windows = Counter()
     sorted_ranges = {kind: _merge_intervals(values) for kind, values in ranges.items()}
-    for row in records(path):
+    for row in _validated_records(records(path), report.header["schema_version"]):
         if row["event"] != "frame_anomaly":
             continue
         window = event_window(row, start)
         if window is None:
             continue
         at = window[0]
-        windows[int(at // 10) * 10] += 1
-        for kind, (starts, ends) in sorted_ranges.items():
-            index = bisect_right(starts, at) - 1
-            if index >= 0 and at <= ends[index]:
-                report.correlations[kind] += 1
+        phase = row["data"].get("phase", "unknown")
+        if row["data"].get("timing_basis") != "observed_poll_only":
+            report.phase_windows[phase][int(at // 10) * 10] += 1
+            for kind, (starts, ends) in sorted_ranges.items():
+                index = bisect_right(starts, at) - 1
+                if index >= 0 and at <= ends[index]:
+                    report.correlations[kind] += 1
+                    report.phase_correlations[phase][kind] += 1
         report.biggest_frames.append((at, row["data"]))
         report.biggest_frames.sort(key=lambda pair: max(pair[1].get("gpu_ms", 0), pair[1].get("client_interval_ms", 0)),
                                    reverse=True)
         del report.biggest_frames[5:]
-    report.busiest_windows = windows.most_common(5)
 
 
-def _plot_values(row: dict):
+def _plot_values(row: dict, window: tuple[float, float], detailed_peaks: set[str]):
     event, data = row["event"], row["data"]
+    start, end = window
     if event == "frames":
         for key, aggregate in data["metrics"].items():
-            if key in FRAME_KEYS:
-                yield FRAME_KEYS[key], aggregate["max"]
+            if key in FRAME_KEYS and key not in detailed_peaks:
+                offset = aggregate.get("max_offset_seconds")
+                at = end if offset is None else min(end, max(start, row["elapsed_seconds"] + offset))
+                yield FRAME_KEYS[key], at, aggregate["max"]
         if data["duration_seconds"] > 0:
-            yield "Compositor frame cadence (FPS)", data["consecutive_frames"] / data["duration_seconds"]
+            yield "Compositor frame cadence (FPS)", end, data["consecutive_frames"] / data["duration_seconds"]
+    if event == "frame_anomaly":
+        for key, label in FRAME_KEYS.items():
+            if _number(data.get(key)):
+                yield label, end, data[key]
     for key, (label, divisor) in METRICS.get(event, {}).items():
         value = data.get(key)
-        if _number(value):
-            yield label, value / divisor
+        if _number(value) and (event != "network" or data.get("valid")) and data.get("available", True):
+            yield label, end, value / divisor
+
+
+def _timeline_records(stream):
+    # Frame details are written immediately after their enclosing batch. Retain the
+    # batch until its details have had a chance to supply the peak's own timestamp.
+    batch = None
+    detailed_peaks = set()
+    for row in stream:
+        if (batch and row["event"] == "frame_anomaly"
+                and row["elapsed_seconds"] == batch["elapsed_seconds"]):
+            for key, aggregate in batch["data"]["metrics"].items():
+                if row["data"].get(key) == aggregate["max"]:
+                    detailed_peaks.add(key)
+            yield row, set()
+            continue
+        if batch:
+            yield batch, detailed_peaks
+            batch, detailed_peaks = None, set()
+        if row["event"] == "frames":
+            batch = row
+        else:
+            yield row, set()
+    if batch:
+        yield batch, detailed_peaks
 
 
 def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list]:
     """Return min/max envelopes and a bounded collection of timed annotations."""
     buckets = defaultdict(dict)
     events = {}
+    breaks = defaultdict(list)
+    present = set()
     start = _source_timestamp(report.started)
     stride = max(report.duration / limit, 0.02)
-    for row in records(path):
+    stream = _validated_records(records(path), report.header["schema_version"])
+    for row, detailed_peaks in _timeline_records(stream):
         window = event_window(row, start)
         observed_only = window is None and row["event"] in {"steamvr_event", "kernel_event"}
         if observed_only:
@@ -395,31 +496,55 @@ def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list]
             continue
         at = window[1]
         index = int(at / stride)
-        for name, value in _plot_values(row):
+        event, data = row["event"], row["data"]
+        for key, (label, _) in METRICS.get(event, {}).items():
+            if label in present and (
+                not _number(data.get(key)) or not data.get("available", True)
+                or (event == "network" and not data.get("valid"))
+            ):
+                breaks[label].append(at)
+                present.discard(label)
+        if ((event == "frame_status" and not data.get("available"))
+                or (event == "frame_gap" and data.get("kind") in
+                    {"capture_gap", "legacy_index_discontinuity", "legacy_history_regression",
+                     "compositor_restarted", "frame_index_reset"})):
+            for label in (*FRAME_KEYS.values(), "Compositor frame cadence (FPS)"):
+                breaks[label].append(at)
+        for name, point_at, value in _plot_values(row, window, detailed_peaks):
+            present.add(name)
             values = buckets[name]
-            low, high = values.get(index, ((at, value), (at, value)))
-            values[index] = (min(low, (at, value), key=lambda point: point[1]),
-                             max(high, (at, value), key=lambda point: point[1]))
-        event = row["event"]
+            bucket = int(point_at / stride)
+            point = point_at, value
+            low, high = values.get(bucket, (point, point))
+            values[bucket] = (min(low, point, key=lambda sample: sample[1]),
+                              max(high, point, key=lambda sample: sample[1]))
         if event in DIAGNOSTIC_EVENTS:
             label = event_label(row)
             if observed_only:
                 label += " (observed time)"
-            key = index, event
-            if event == "marker" or key not in events:
-                marker_key = (key, at) if event == "marker" else key
-                events[marker_key] = (*window, label, event)
+            elif event in {"frame_anomaly", "frame_gap"}:
+                if data.get("timing_basis") == "estimated_from_poll":
+                    label += " (estimated time)"
+                elif data.get("timing_basis") == "observed_poll_only":
+                    label += " (observed time)"
+            key = index, event, label
+            if event in {"marker", "steamvr_event", "kernel_event"}:
+                key = key, len(events)
+            events.setdefault(key, (*window, label, event))
     series = {}
     for name, values in buckets.items():
         points = []
         previous = None
-        for bucket, (low, high) in sorted(values.items()):
+        interruptions = sorted(breaks[name])
+        typical = _plot_interval(name, report.header)
+        for point in sorted({point for bounds in values.values() for point in bounds}):
             if previous is not None:
-                typical = _plot_interval(name, report.header)
-                if min(low[0], high[0]) - previous > max(typical * 2.5, stride * 2.5):
+                gap_index = bisect_right(interruptions, previous)
+                broken = gap_index < len(interruptions) and interruptions[gap_index] <= point[0]
+                if broken or point[0] - previous > max(typical * 2.5, stride * 2.5):
                     points.append((previous, math.nan))
-            points.extend(sorted({low, high}))
-            previous = max(low[0], high[0])
+            points.append(point)
+            previous = point[0]
         series[name] = points
     return series, sorted(events.values())
 

@@ -96,7 +96,7 @@ def test_compositor_deduplicates_history_reports_gaps_and_tracks_frame_details()
     assert history.consume([a], 50, 10)[0][1]["available"] is False
     result = history.consume([a, b, c], 50.1, 10)
     assert [name for name, _ in result] == ["frame_status", "frame_gap"]
-    assert result[1][1]["missing_frames"] == 2
+    assert result[1][1]["missing_indices"] == 2
     assert history.consume([a, b, c], 50.2, 10) == []
     (_, summary), (_, spike), (_, reprojection) = history.flush(50.3)
     assert spike["over_budget"] and not spike["reprojected"]
@@ -189,6 +189,16 @@ def test_process_growth_is_measured_without_recording_paths(monkeypatch):
     assert rows[1][1] == {"kind": "sustained_growth", "metric": "rss_bytes", "pid": process.pid,
                           "bytes": 3*mib, "duration_seconds": 3}
 
+    startup = memory.Memory(
+        Settings(memory_interval=2, memory_growth_mib=1, memory_growth_percent=10, memory_growth_seconds=12),
+        SimpleNamespace(device=lambda: None), lambda: process.pid,
+    )
+    diagnostics = []
+    for index, value in enumerate((1, 4, 8, 12, 12, 12, 12, 12, 12, 2)):
+        process.info["memory_info"] = SimpleNamespace(rss=value*mib)
+        diagnostics.extend(item for kind, item in startup.sample(index*2) if kind == "memory_event")
+    assert [item["kind"] for item in diagnostics] == ["process_memory_peak"]
+
 
 def test_vulkan_metadata_matches_pci_model_without_recording_full_output(monkeypatch):
     from vr_diagnostics.sources import gpu
@@ -227,3 +237,145 @@ def test_manifest_uses_mounted_branch_and_rejects_build_newer_than_process(tmp_p
     installation = Installation(None, None, manifest)
     assert installation.metadata(100) == {"build_id": "12345", "channel": channel}
     assert installation.metadata(70) == {"build_id": None, "channel": None}
+
+
+def test_replayed_or_shorter_history_cannot_count_frames_again():
+    history = FrameHistory()
+    baseline = frame(13667, 10)
+    first = frame(13669, 10.02, 56)
+    second = frame(13694, 10.24, 112.327)
+    stamp = 100.0
+    history.consume([baseline], stamp, 8.33)
+    history.consume([baseline, first, second], stamp + .24, 8.33)
+    assert history.consume([baseline, first], stamp + .28, 8.33) == []
+    assert history.consume([first, frame(13694, 10.245, 112.327)], stamp + .30, 8.33) == []
+    assert history.consume([openvr.Compositor_FrameTiming()], stamp + .35, 8.33)
+    assert history.consume([baseline, first, second], stamp + .40, 8.33) == []
+    rows = history.consume([first, second, frame(13695, 10.25, 50)], stamp + .45, 8.33)
+    rows += history.flush(stamp + .48)
+    assert [data["frame_index"] for event, data in rows if event == "frame_anomaly"] == [13695]
+
+
+def test_scanouts_reprojection_and_index_gaps_have_separate_counters():
+    history = FrameHistory()
+    history.consume([frame(20, 1)], 5, 10)
+    item = frame(22, 1.02, 56, openvr.VRCompositor_ReprojectionAsync)
+    item.m_nNumDroppedFrames = 2
+    item.m_nNumFramePresents = 1
+    item.m_nNumMisPresented = 1
+    rows = history.consume([item], 5.02, 10) + history.flush(5.03)
+    by_event = dict(rows)
+    assert by_event["frame_gap"]["missing_indices"] == 1
+    assert by_event["frame_gap"]["kind"] == "capture_gap"
+    assert by_event["frames"]["count"] == 1
+    assert by_event["frames"]["previous_frame_scanouts"] == 2
+    assert by_event["frames"]["mis_presentations"] == 1
+    assert by_event["frames"]["reprojection"] == 0
+    assert by_event["frames"]["flagged_frames"] == 1
+    assert by_event["frame_anomaly"]["over_budget"] is True
+    assert not by_event["frame_anomaly"]["reprojected"]
+
+
+def test_frame_clock_discontinuity_keeps_forward_indices_and_avoids_cadence():
+    history = FrameHistory()
+    history.consume([frame(502, 100)], 500, 10)
+    history.consume([frame(503, 100.01)], 500.02, 10)
+    rows = history.consume([frame(504, 1, 112.327)], 500.04, 10)
+    assert [data["kind"] for event, data in rows if event == "frame_gap"] == ["frame_time_discontinuity"]
+    invalid = frame(505, float("nan"), 36)
+    rows.extend(history.consume([invalid], 500.05, 10))
+    rows.extend(history.flush(500.1))
+    anomalies = [data for event, data in rows if event == "frame_anomaly"]
+    assert [entry["frame_index"] for entry in anomalies] == [504, 505]
+    assert [entry["timing_basis"] for entry in anomalies] == ["observed_poll_only"] * 2
+    assert all(frame["duration_seconds"] == 0 for event, frame in rows if event == "frames" and frame["count"] == 2)
+    assert history.restart(500.2)[0][1]["kind"] == "compositor_restarted"
+    history.consume([frame(503, 1)], 500.3, 10)
+    history.consume([frame(504, 1.01, 56)], 500.32, 10)
+    assert history.flush(500.4)[1][1]["frame_epoch"] == 1
+
+
+def test_frame_counter_wrap_and_confirmed_index_reset_are_distinct():
+    history = FrameHistory()
+    history.consume([frame(2**32 - 1, 50)], 100, 10)
+    assert not any(event == "frame_gap" for event, _ in history.consume([frame(0, 50.01)], 100.01, 10))
+    history = FrameHistory()
+    history.consume([frame(1000, 50)], 100, 10)
+    for index in (1, 2, 3):
+        rows = history.consume([frame(index, 1 + index / 100), frame(index + 1, 1.02 + index / 100)],
+                               100 + index / 10, 10)
+    assert [data["kind"] for event, data in rows if event == "frame_gap"] == ["frame_index_reset"]
+
+
+def test_runtime_phases_use_application_or_confirmed_connection(monkeypatch):
+    from vr_diagnostics.sources import steamvr
+
+    connection = None
+    monkeypatch.setattr(steamvr, "discover", lambda override: Installation(None, None, None))
+    source = steamvr.SteamVR("", lambda: connection)
+    assert source._update_phase(1)[0][1]["phase"] == "unavailable"
+    source.compositor = object()
+    source.details = {"headset_connected": True}
+    source.connected_before = True
+    assert source._update_phase(2)[0][1]["phase"] == "waiting"
+    source.history.state = "collecting"
+    assert source._update_phase(3)[0][1]["phase"] == "compositor_only"
+    source.scene_state = openvr.EVRSceneApplicationState_Running
+    source.scene_pid = 42
+    assert source._update_phase(4)[0][1]["phase"] == "active_application"
+    connection = (4.5, True)
+    assert source._update_phase(5)[0][1]["phase"] == "active_streaming"
+    assert source._phase_at(3.5) == "compositor_only"
+    source.details["headset_connected"] = False
+    assert source._update_phase(6)[0][1]["phase"] == "interrupted"
+    source.details["headset_connected"] = True
+    assert source._update_phase(7)[0][1]["phase"] == "active_application"
+
+
+def test_steam_logs_merge_near_matching_copies_one_to_one(tmp_path, monkeypatch):
+    from vr_diagnostics.sources import logs
+
+    monkeypatch.setattr(logs, "discover", lambda override: Installation(None, tmp_path, None))
+    source = SteamLogs("")
+    try:
+        def log(stamp, frame_id):
+            return (f"2026-11-23T14:18:14.{stamp}+00:00 "
+                    f"Reset video stream because frame ID was not what we expected. wgp id ({frame_id}) - last id (10974)\n")
+
+        (tmp_path / "vrserver.txt").write_text(log("157731", 1) + log("162000", 1))
+        (tmp_path / "driver_vrlink.txt").write_text(log("157687", 1) + log("158777", 2) +
+                                                  "2026-11-23T14:18:14.170000+00:00 [Info] - Connection active at 1960.140893\n")
+        rows = [data for event, data in source.sample(10) if event == "steamvr_event"]
+        assert [data["frame_id"] for data in rows if "frame_id" in data] == [1, 1, 2]
+        assert rows[0]["sources"] == ["driver_vrlink", "vrserver"]
+        assert source.connection == (10, True)
+    finally:
+        source.close()
+
+
+def test_gpu_uses_selected_device_and_keeps_combined_vcn_separate(tmp_path, monkeypatch):
+    from vr_diagnostics.sources import gpu
+
+    devices = []
+    for index, address in enumerate(("0000:01:00.0", "0000:02:00.0")):
+        device = tmp_path / address
+        (device / "hwmon/hwmon0").mkdir(parents=True)
+        for name, value in {"gpu_busy_percent": str(10 + index), "vcn_busy_percent": "80",
+                            "mem_info_vram_total": str(1024 * (index + 1)),
+                            "mem_info_vram_used": "128", "pp_dpm_sclk": "0: 400Mhz\n1: 800Mhz *",
+                            "hwmon/hwmon0/power1_average": "65000000"}.items():
+            (device / name).write_text(value)
+        devices.append(GPU(f"card{index}", device, "0x1002", "0x1234", "amdgpu"))
+    monkeypatch.setattr(gpu, "gpus", lambda: devices)
+    monkeypatch.setattr(gpu, "vulkan_devices", lambda: {})
+    _, data = gpu.Graphics("0000:01:00.0").sample(1)[0]
+    assert data["device"]["drm_card"] == "card0"
+    assert data["gpu_percent"] == 10 and data["video_percent"] == 80
+    assert data["gpu_clock_mhz"] == 800 and data["power_w"] == 65
+    assert data["vram_available_bytes"] == 896
+    assert data["metric_sources"]["video_percent"].endswith("(combined VCN %)")
+    assert "encode_percent" not in data and "decode_percent" not in data
+    (devices[1].device / "vcn_busy_percent").write_text("199")
+    _, auto = gpu.Graphics("").sample(1)[0]
+    assert auto["device"]["drm_card"] == "card1"
+    assert "video_percent" not in auto

@@ -9,6 +9,17 @@ from .linux import command, number, read_text
 
 
 DRM = Path("/sys/class/drm")
+SYSFS_SOURCES = {
+    "gpu_percent": "DRM sysfs gpu_busy_percent (%)",
+    "video_percent": "AMDGPU sysfs vcn_busy_percent (combined VCN %)",
+    "vram_total_bytes": "DRM sysfs mem_info_vram_total (bytes)",
+    "vram_used_bytes": "DRM sysfs mem_info_vram_used (bytes)",
+    "vram_available_bytes": "DRM sysfs VRAM total minus used (bytes)",
+    "gpu_clock_mhz": "AMDGPU sysfs pp_dpm_sclk active state (MHz)",
+    "memory_clock_mhz": "AMDGPU sysfs pp_dpm_mclk active state (MHz)",
+    "temperature_c": "GPU hwmon temp1_input (m°C → °C)",
+    "power_w": "GPU hwmon power1_average (µW → W)",
+}
 NVIDIA_COLUMNS = {
     "utilization.gpu": "gpu_percent",
     "memory.total": "vram_total_bytes",
@@ -37,7 +48,9 @@ class GPU:
 
     def metadata(self) -> dict:
         driver_version = read_text(Path("/sys/module") / self.driver / "version") if self.driver else None
-        return {"vendor": self.vendor, "model_id": self.model_id,
+        address = self.device.name
+        return {"vendor": self.vendor, "model_id": self.model_id, "drm_card": self.card,
+                "pci_address": address if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", address) else None,
                 "driver": self.driver, "driver_version": driver_version}
 
 
@@ -72,12 +85,12 @@ def _nvidia_metrics(gpu: GPU) -> dict:
     if not output:
         return {}
     row = next(csv.reader(output.splitlines()), [])
-    if len(row) != len(NVIDIA_COLUMNS):
+    if len(row) != len(NVIDIA_COLUMNS) or len(output.splitlines()) != 1:
         return {}
     values = {}
     for key, raw in zip(NVIDIA_COLUMNS.values(), row):
         value = number(raw.strip())
-        if value is not None:
+        if value is not None and (not key.endswith("_percent") or value <= 100):
             values[key] = int(value * 2**20) if key.endswith("_bytes") else value
     return values
 
@@ -92,7 +105,7 @@ def _sysfs_metrics(gpu: GPU) -> dict:
     device = gpu.device
     values = {
         "gpu_percent": number(read_text(device / "gpu_busy_percent")),
-        "video_percent": number(read_text(device / "vcn_busy_percent")),
+        "video_percent": number(read_text(device / "vcn_busy_percent")) if gpu.driver == "amdgpu" else None,
         "vram_total_bytes": number(read_text(device / "mem_info_vram_total")),
         "vram_used_bytes": number(read_text(device / "mem_info_vram_used")),
         "gpu_clock_mhz": _clock(device / "pp_dpm_sclk"),
@@ -109,16 +122,15 @@ def _sysfs_metrics(gpu: GPU) -> dict:
     for hwmon in sorted(device.glob("hwmon/hwmon*")):
         temperature = number(read_text(hwmon / "temp1_input"))
         power = number(read_text(hwmon / "power1_average"))
-        if temperature is not None:
+        if temperature is not None and "temperature_c" not in values:
             values["temperature_c"] = temperature / 1000
-        if power is not None:
+        if power is not None and "power_w" not in values:
             values["power_w"] = power / 1e6
-        if temperature is not None or power is not None:
-            break
     total, used = values["vram_total_bytes"], values["vram_used_bytes"]
     if total is not None and used is not None and total >= used:
         values["vram_available_bytes"] = total - used
-    return {key: value for key, value in values.items() if value is not None}
+    return {key: value for key, value in values.items()
+            if value is not None and (not key.endswith("_percent") or value <= 100)}
 
 
 def vulkan_devices() -> dict:
@@ -161,10 +173,21 @@ class Graphics:
         if self.vulkan is None:
             self.vulkan = vulkan_devices()
         metrics = _sysfs_metrics(gpu)
+        sources = {key: SYSFS_SOURCES[key] for key in metrics}
+        if gpu.driver == "amdgpu" and "power_w" in metrics:
+            sources["power_w"] = "AMDGPU hwmon power1_average (SoC µW → W; includes CPU on APUs)"
+        if gpu.vendor == "Intel" and "gpu_clock_mhz" in metrics:
+            sources["gpu_clock_mhz"] = "Intel DRM sysfs GT clock (MHz)"
         if gpu.vendor == "NVIDIA":
-            metrics.update(_nvidia_metrics(gpu))
+            nvidia = _nvidia_metrics(gpu)
+            metrics.update(nvidia)
+            sources.update({key: f"nvidia-smi {column}" for column, key in NVIDIA_COLUMNS.items() if key in nvidia})
+            if {"vram_used_bytes", "vram_total_bytes"} & nvidia.keys() and "vram_available_bytes" not in nvidia:
+                # Avoid combining two VRAM accounting interfaces in one derived value.
+                metrics.pop("vram_available_bytes", None)
+                sources.pop("vram_available_bytes", None)
         device = {**gpu.metadata(), **self.vulkan.get((gpu.vendor_id, gpu.model_id), {})}
-        return [("gpu", {"available": bool(metrics), "device": device, **metrics})]
+        return [("gpu", {"available": bool(metrics), "device": device, "metric_sources": sources, **metrics})]
 
 
 def drm_process(pid: int, gpu: GPU, proc: Path = Path("/proc")) -> dict:

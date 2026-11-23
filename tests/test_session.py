@@ -11,7 +11,7 @@ def test_session_is_readable_during_recording_and_ends_with_summary(tmp_path):
     session.finish()
 
     start, marker, end = records(session.path)
-    assert start["data"]["schema_version"] == 1
+    assert start["data"]["schema_version"] == 2
     assert start["timestamp"].endswith("+00:00")
     assert marker["elapsed_seconds"] == 1
     assert end["data"]["event_counts"] == {"session_started": 1, "marker": 1}

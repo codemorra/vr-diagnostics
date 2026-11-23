@@ -96,22 +96,31 @@ class Memory:
                 if current is None:
                     continue
                 trend_key = (key, metric)
-                since, baseline, previous, increases, warned = self.growth.get(
-                    trend_key, (now, current, current, 0, False))
-                if current < previous:
-                    if previous - current >= self.settings.memory_growth_mib * 2**20:
-                        events.append(("memory_event", {"kind": "process_memory_peak", "metric": metric,
-                                                         "pid": pid, "peak_bytes": previous}))
-                    since, baseline, increases, warned = now, current, 0, False
+                threshold = self.settings.memory_growth_mib * 2**20
+                stable_for = max(2 * self.settings.memory_interval,
+                                 min(30, self.settings.memory_growth_seconds / 4))
+                since, baseline, peak, increases, last_rise, previous_at, warned = self.growth.get(
+                    trend_key, (now, current, current, 0, now, now, False))
+                if peak - current >= threshold:
+                    events.append(("memory_event", {"kind": "process_memory_peak", "metric": metric,
+                                                     "pid": pid, "peak_bytes": peak}))
+                if (now - previous_at > 2.5 * self.settings.memory_interval
+                        or now - last_rise >= stable_for or peak - current >= threshold / 4
+                        or current < baseline):
+                    since, baseline, peak, increases, last_rise, warned = now, current, current, 0, now, False
+                rising = current > peak
+                if rising:
+                    peak = current
+                    increases += 1
+                    last_rise = now
                 increase = current - baseline
-                increases += current > previous
-                if (not warned and increases >= 3 and now - since >= self.settings.memory_growth_seconds
-                        and increase >= self.settings.memory_growth_mib * 2**20
+                if (rising and not warned and increases >= 3 and now - since >= self.settings.memory_growth_seconds
+                        and increase >= threshold
                         and increase >= baseline * self.settings.memory_growth_percent / 100):
                     events.append(("memory_event", {"kind": "sustained_growth", "metric": metric,
                                                      "pid": pid, "bytes": increase, "duration_seconds": now - since}))
                     warned = True
-                next_growth[trend_key] = since, baseline, current, increases, warned
+                next_growth[trend_key] = since, baseline, peak, increases, last_rise, now, warned
         self.growth = next_growth
         self.engines = next_engines
         data["processes"].sort(key=lambda p: p["rss_bytes"], reverse=True)

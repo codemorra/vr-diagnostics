@@ -11,7 +11,7 @@ from typing import Iterator
 from uuid import UUID, uuid4
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def utc_timestamp() -> str:

@@ -119,9 +119,9 @@ def record(settings: Settings, *, session_id: str | None = None, status: bool = 
     steam = None
     steam_logs = None
     try:
-        steam = SteamVR(settings.steamvr_dir)
-        graphics = Graphics(settings.gpu)
         steam_logs = SteamLogs(settings.steamvr_dir)
+        steam = SteamVR(settings.steamvr_dir, lambda: steam_logs.connection)
+        graphics = Graphics(settings.gpu)
         samplers = [
             Sampler("steamvr", settings.frame_interval, steam.sample),
             Sampler("steamvr_logs", settings.log_interval, steam_logs.sample),

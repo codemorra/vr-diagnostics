@@ -1,6 +1,6 @@
 """SteamVR installation metadata and OpenVR background sampling."""
 
-from collections import Counter
+from collections import Counter, deque
 from ctypes import sizeof
 from dataclasses import dataclass
 import json
@@ -19,7 +19,9 @@ from .linux import read_text
 STEAMVR_APP_ID = "250820"
 RUNTIME_ERRORS = (openvr.OpenVRError, OSError, ValueError)
 HISTOGRAM_STEP_MS = 0.25
-HISTOGRAM_MAX_BIN = 400
+HISTOGRAM_MAX_BIN = 4000
+FRAME_INDEX_MODULUS = 1 << 32
+FRAME_HISTORY_SIZE = 128
 MAX_DETAILED_FRAMES = 6
 FRAME_METRICS = {
     "gpu_ms": "m_flTotalRenderGpuMs",
@@ -193,81 +195,161 @@ class FrameHistory:
         self.pending = []
         self.anomalies = []
         self.gaps = 0
-        self.anchor = None
+        self.anchors = deque()
         self.last_progress = None
         self.state = None
+        self.epoch = 0
+        self.reset_candidate = None
+        self.clock_rebase_pending = False
 
-    def consume(self, frames, now: float, budget_ms: float | None) -> list[tuple[str, dict]]:
-        frames = [frame for frame in frames if math.isfinite(frame.m_flSystemTimeInSeconds)
-                  and frame.m_flSystemTimeInSeconds > 0]
-        events = []
+    @staticmethod
+    def _stamp(frame):
+        stamp = frame.m_flSystemTimeInSeconds
+        return stamp if math.isfinite(stamp) and stamp > 0 else None
+
+    def restart(self, now: float) -> list:
+        events = self.flush(now)
+        if self.last is not None:
+            events.append(("frame_gap", {"kind": "compositor_restarted", "frame_epoch": self.epoch}))
+        self.last = self.last_progress = self.state = self.reset_candidate = None
+        self.clock_rebase_pending = False
+        self.anchors.clear()
+        self.epoch += 1
+        return events
+
+    def consume(self, frames, now: float, budget_ms: float | None, *,
+                observed_at: float | None = None, poll_duration: float | None = None,
+                phase_at=lambda _: "unknown") -> list[tuple[str, dict]]:
+        """Use the serial frame index for identity and the runtime clock only for timing."""
+        observed_at = now if observed_at is None else observed_at
+        # OpenVR may return an unfilled entry; index zero is valid when it carries a timestamp.
+        frames = [f for f in frames if f.m_nFrameIndex or self._stamp(f) is not None]
         if not frames:
+            self.anchors.clear()
             return self.flush(now) + self._status("no_frame_history")
-        newest = frames[-1]
-        clock = newest.m_flSystemTimeInSeconds
-        if self.last is None or clock < self.last[0]:
+        if self.last is None:
+            newest = frames[-1]
+            self.last = newest.m_nFrameIndex, self._stamp(newest)
+            return self._status("waiting_for_new_frames")
+
+        last_index, last_stamp = self.last
+        distance = lambda index: (index - last_index) % FRAME_INDEX_MODULUS
+        forward = [f for f in frames if 0 < distance(f.m_nFrameIndex) < FRAME_INDEX_MODULUS // 2]
+        if not forward:
+            newest = frames[-1]
+            backwards = (last_index - newest.m_nFrameIndex) % FRAME_INDEX_MODULUS
+            # A shrinking/older buffer is normal. Require sustained progress in a disjoint
+            # lower index range before accepting an unannounced reset in the same process.
+            disjoint = FRAME_HISTORY_SIZE <= backwards < FRAME_INDEX_MODULUS // 2
+            coherent = len(frames) > 1 and all(
+                0 < (b.m_nFrameIndex - a.m_nFrameIndex) % FRAME_INDEX_MODULUS < FRAME_HISTORY_SIZE
+                for a, b in zip(frames, frames[1:]))
+            stamp = self._stamp(newest)
+            if disjoint and coherent and stamp is not None:
+                old_index, old_stamp, count = self.reset_candidate or (newest.m_nFrameIndex, stamp, 0)
+                if count and newest.m_nFrameIndex > old_index and stamp > old_stamp:
+                    count += 1
+                else:
+                    count = 1
+                self.reset_candidate = newest.m_nFrameIndex, stamp, count
+                if count >= 3:
+                    events = self.flush(now)
+                    self.last = newest.m_nFrameIndex, stamp
+                    self.epoch += 1
+                    self.anchors.clear()
+                    self.last_progress = None
+                    self.clock_rebase_pending = False
+                    self.reset_candidate = None
+                    return events + [("frame_gap", {"kind": "frame_index_reset", "frame_epoch": self.epoch})] + self._status("waiting_for_new_frames")
+            else:
+                self.reset_candidate = None
+            if self.last_progress is not None and observed_at - self.last_progress > 0.5:
+                self.anchors.clear()
+                return self.flush(now) + self._status("no_new_frames")
+            return []
+
+        self.reset_candidate = None
+        forward.sort(key=lambda f: distance(f.m_nFrameIndex))
+        prior_poll = self.last_progress
+        elapsed = observed_at - prior_poll if prior_poll is not None else None
+        newest_stamp = self._stamp(forward[-1])
+        clock_jump = (last_stamp is not None and newest_stamp is not None and
+                      (newest_stamp < last_stamp or
+                       (elapsed is not None and newest_stamp - last_stamp > elapsed + 0.25)))
+        events = []
+        if clock_jump:
+            self.anchors.clear()
+            self.clock_rebase_pending = True
             events.extend(self.flush(now))
-            if self.last is not None:
-                events.append(("frame_gap", {"kind": "compositor_clock_reset"}))
-            self.last = (clock, newest.m_nFrameIndex)
-            self.anchor = None
-            self.last_progress = None
-            return events + self._status("waiting_for_new_frames")
-        fresh = [frame for frame in frames if frame.m_flSystemTimeInSeconds > self.last[0]
-                 and frame.m_nFrameIndex != self.last[1]]
-        if not fresh:
-            if self.last_progress is not None and now - self.last_progress > 0.5:
-                events.extend(self.flush(now))
-                self.anchor = None
-                events.extend(self._status("no_new_frames"))
-            return events
-        if self.anchor is None or self.last_progress is None or now - self.last_progress > 0.5:
-            self.anchor = now - clock
-        else:
-            self.anchor = min(self.anchor, now - clock)
-        self.last_progress = now
+            events.append(("frame_gap", {"kind": "frame_time_discontinuity", "frame_epoch": self.epoch}))
+        if elapsed is not None and elapsed > 0.5:
+            self.anchors.clear()
+        if newest_stamp is None:
+            self.anchors.clear()
+        self.last_progress = observed_at
         events.extend(self._status("collecting"))
-        for frame in fresh:
-            stamp = frame.m_flSystemTimeInSeconds
+        if newest_stamp is not None and not clock_jump:
+            self.anchors.append((observed_at, observed_at - newest_stamp))
+        while self.anchors and self.anchors[0][0] < observed_at - 2:
+            self.anchors.popleft()
+        anchor = min((offset for _, offset in self.anchors), default=None)
+        for frame in forward:
+            stamp = self._stamp(frame)
             index = frame.m_nFrameIndex
-            if stamp <= self.last[0]:
+            steps = (index - self.last[0]) % FRAME_INDEX_MODULUS
+            if not 0 < steps < FRAME_INDEX_MODULUS // 2:
                 continue
-            steps = (index - self.last[1]) % (1 << 32)
-            if steps == 0:
-                continue
-            frame_seconds = stamp - self.last[0]
-            estimate = min(now, stamp + self.anchor)
-            self.last = stamp, index
+            previous_stamp = self.last[1]
+            frame_seconds = stamp - previous_stamp if stamp is not None and previous_stamp is not None else None
+            self.last = index, stamp
+            coherent_time = not clock_jump and stamp is not None and newest_stamp is not None and 0 <= newest_stamp - stamp <= 2.0
+            estimate = min(observed_at, stamp + anchor) if coherent_time and anchor is not None else observed_at
+            basis = "estimated_from_poll" if coherent_time and anchor is not None else "observed_poll_only"
+            phase = phase_at(estimate) if basis == "estimated_from_poll" else "unknown"
+            if self.pending and (self.pending[-1]["phase"] != phase or
+                                 self.pending[-1]["budget_ms"] != budget_ms):
+                events.extend(self.flush(now))
             if steps != 1:
-                lost = steps - 1 if 1 < steps < (1 << 31) else None
-                self.gaps += lost or 0
-                events.append(("frame_gap", {"kind": "frame_index_gap", "missing_frames": lost,
-                                             "offset_seconds": round(estimate - now, 6)}))
-            consecutive = steps == 1 and 0 < frame_seconds <= 0.25
+                self.gaps += steps - 1
+                events.append(("frame_gap", {"kind": "capture_gap", "missing_indices": steps - 1,
+                                             "frame_epoch": self.epoch, "phase": phase,
+                                             "timing_basis": basis, "offset_seconds": estimate - now}))
+            consecutive = (steps == 1 and not clock_jump and not self.clock_rebase_pending
+                           and frame_seconds is not None and 0 < frame_seconds <= 0.25)
             frame_data = _frame_metrics(frame)
-            reprojected = bool(frame.m_nReprojectionFlags & 0x03) or frame.m_nNumFramePresents > 1
-            dropped = frame.m_nNumDroppedFrames
+            flags = frame.m_nReprojectionFlags
+            reprojection_reason = bool(flags & (openvr.VRCompositor_ReprojectionReason_Cpu |
+                                                 openvr.VRCompositor_ReprojectionReason_Gpu))
             repeated = max(0, frame.m_nNumFramePresents - 1)
+            reprojected = reprojection_reason or repeated > 0
+            previous_scanouts = frame.m_nNumDroppedFrames
             late = frame.m_nNumMisPresented
             over = budget_ms is not None and frame_data.get("gpu_ms", -1) > budget_ms
             compositor_cpu_over = budget_ms is not None and frame_data.get("compositor_cpu_ms", -1) > budget_ms
             client_late = budget_ms is not None and frame_data.get("client_interval_ms", -1) > budget_ms * 1.2
             self.pending.append({
-                "at": estimate, "metrics": frame_data, "budget_ms": budget_ms, "reprojection": reprojected,
-                "dropped": dropped, "repeated": repeated, "late": late, "over_budget": over,
+                "at": estimate, "metrics": frame_data, "budget_ms": budget_ms, "phase": phase,
+                "reprojection": reprojected, "previous_frame_scanouts": previous_scanouts,
+                "extra_presentations": repeated, "mis_presentations": late, "over_budget": over,
                 "compositor_cpu_over_budget": compositor_cpu_over,
                 "consecutive_seconds": frame_seconds if consecutive else 0,
             })
-            if (over or compositor_cpu_over or client_late or reprojected or dropped or late
+            if not clock_jump:
+                self.clock_rebase_pending = False
+            motion = bool(flags & openvr.VRCompositor_ReprojectionMotion)
+            if (over or compositor_cpu_over or client_late or reprojected or motion or previous_scanouts or late
                     or frame_data.get("present_block_ms", 0) > 2):
                 self.anomalies.append((estimate, {
-                    **frame_data, "frame_index": index, "budget_ms": budget_ms,
+                    **frame_data, "frame_index": index, "frame_epoch": self.epoch,
+                    "budget_ms": budget_ms, "phase": phase,
                     "over_budget": over, "compositor_cpu_over_budget": compositor_cpu_over,
-                    "reprojected": reprojected, "dropped": dropped,
-                    "repeated": repeated, "mis_presented": late,
-                    "timing_basis": "estimated_from_poll",
+                    "reprojected": reprojected, "reprojection_flags": flags,
+                    "motion_smoothing": motion, "previous_frame_scanouts": previous_scanouts,
+                    "extra_presentations": repeated, "mis_presentations": late,
+                    "timing_basis": basis, "frame_clock_seconds": stamp,
+                    "poll_duration_seconds": poll_duration,
                 }))
-        if self.pending and (now - self.pending[0]["at"] >= 0.5 or len(self.pending) >= 250):
+        if self.pending and (observed_at - self.pending[0]["at"] >= 0.5 or len(self.pending) >= 250):
             events.extend(self.flush(now))
         return events
 
@@ -283,20 +365,25 @@ class FrameHistory:
         frames, self.pending = self.pending, []
         summaries = {}
         for name in FRAME_METRICS:
-            values = [f["metrics"][name] for f in frames if name in f["metrics"]]
+            timed_values = [(f["metrics"][name], f["at"]) for f in frames if name in f["metrics"]]
+            values = [value for value, _ in timed_values]
             if not values:
                 continue
             bins = Counter(min(HISTOGRAM_MAX_BIN, int(value / HISTOGRAM_STEP_MS)) for value in values)
+            peak, peak_at = max(timed_values, key=lambda point: point[0])
             summaries[name] = {"count": len(values), "sum": round(sum(values), 3), "min": min(values),
-                               "max": max(values), "bins": dict(sorted(bins.items()))}
+                               "max": peak, "max_offset_seconds": peak_at - now,
+                               "bins": dict(sorted(bins.items()))}
         intervals = [frame["consecutive_seconds"] for frame in frames if frame["consecutive_seconds"]]
         data = {"count": len(frames), "missed_indices": self.gaps, "metrics": summaries,
                 "duration_seconds": sum(intervals), "consecutive_frames": len(intervals),
                 "start_offset_seconds": min(frame["at"] for frame in frames) - now,
                 "end_offset_seconds": max(frame["at"] for frame in frames) - now,
-                "budget_ms": frames[-1]["budget_ms"]}
+                "budget_ms": frames[-1]["budget_ms"], "phase": frames[-1]["phase"],
+                "frame_epoch": self.epoch}
         data.update({key: sum(frame[key] for frame in frames)
-                     for key in ("reprojection", "dropped", "repeated", "late", "over_budget",
+                     for key in ("reprojection", "previous_frame_scanouts", "extra_presentations",
+                                 "mis_presentations", "over_budget",
                                  "compositor_cpu_over_budget")})
         anomalies, self.anomalies = self.anomalies, []
         detailed = self._select_anomalies(anomalies)
@@ -314,7 +401,7 @@ class FrameHistory:
             return anomalies
         # Keep onset and the peaks of each independent timing or presentation metric.
         chosen = {0}
-        for field in ("gpu_ms", "client_interval_ms", "compositor_cpu_ms", "present_block_ms", "dropped"):
+        for field in ("gpu_ms", "client_interval_ms", "compositor_cpu_ms", "present_block_ms", "previous_frame_scanouts"):
             peak = max(range(len(anomalies)), key=lambda index: anomalies[index][1].get(field, 0))
             chosen.add(peak)
         for index in range(len(anomalies) - 1, -1, -1):
@@ -324,10 +411,10 @@ class FrameHistory:
         return [anomalies[index] for index in sorted(chosen)]
 
 
-def current_server():
+def current_process(name):
     for process in psutil.process_iter():
         try:
-            if process.name() == "vrserver" and process.is_running():
+            if process.name() == name and process.is_running():
                 return process
         except (psutil.AccessDenied, psutil.NoSuchProcess):
             continue
@@ -335,11 +422,17 @@ def current_server():
 
 
 class SteamVR:
-    def __init__(self, override: str):
+    def __init__(self, override: str, stream_connection=lambda: None):
         self.override = override
         self.installation = discover(override)
         self.history = FrameHistory()
         self.pid = None
+        self.compositor_identity = None
+        self.connected_before = False
+        self.stream_connection = stream_connection
+        self.connection_valid_after = -math.inf
+        self.scene_state = None
+        self.phases = deque(maxlen=64)
         self.system = None
         self.compositor = None
         self.details = None
@@ -351,15 +444,54 @@ class SteamVR:
                 "runtime": None, "hardware_headset_model": None,
                 "installation_detected": self.installation.runtime is not None}
 
+    def _phase_at(self, at: float) -> str:
+        return next((phase for since, phase in reversed(self.phases) if since <= at), "unknown")
+
+    def _update_phase(self, now: float) -> list:
+        phase, evidence = self._phase()
+        if self.phases and self.phases[-1][1] == phase:
+            return []
+        if phase == "interrupted":
+            self.connection_valid_after = now
+        self.phases.append((now, phase))
+        return [("vr_phase", {"phase": phase, "evidence": evidence})]
+
+    def _phase(self) -> tuple[str, str]:
+        if self.compositor is None:
+            return (("interrupted", "runtime_lost") if self.connected_before
+                    else ("unavailable", "runtime_unavailable"))
+        if not self.details or not self.details.get("headset_connected"):
+            return (("interrupted", "headset_disconnected") if self.connected_before
+                    else ("waiting", "headset_unavailable"))
+        connection = self.stream_connection()
+        if connection and connection[1] and connection[0] > self.connection_valid_after:
+            return "active_streaming", "steam_link_connection_active"
+        if self.scene_state == openvr.EVRSceneApplicationState_Running and self.scene_pid:
+            return "active_application", "openvr_running_scene"
+        if self.scene_state in (openvr.EVRSceneApplicationState_Starting, openvr.EVRSceneApplicationState_Waiting):
+            return "waiting", "openvr_scene_starting"
+        if self.history.state == "collecting":
+            return "compositor_only", "no_confirmed_scene"
+        return "waiting", "waiting_for_frames"
+
     def sample(self, now: float) -> list[tuple[str, dict]]:
         events = []
         if now >= self.next_metadata:
             self.next_metadata = now + 1.0
-            server = current_server()
+            server = current_process("vrserver")
             identity = (server.pid, server.create_time()) if server else None
-            if identity != self.pid:
+            compositor_process = current_process("vrcompositor")
+            compositor_identity = (compositor_process.pid, compositor_process.create_time()) if compositor_process else None
+            if self.pid is not None and identity != self.pid:
                 events.extend(self.close(now))
-                self.pid = identity
+                events.extend(self.history.restart(now))
+            elif (self.compositor_identity is not None and compositor_identity is not None
+                  and compositor_identity != self.compositor_identity):
+                events.extend(self.close(now))
+                events.extend(self.history.restart(now))
+            self.pid = identity
+            if compositor_identity is not None:
+                self.compositor_identity = compositor_identity
             if self.system is None and server is not None:
                 try:
                     self.system = openvr.init(openvr.VRApplication_Background)
@@ -390,35 +522,46 @@ class SteamVR:
                     else:
                         metadata.update(build_id=None, channel=None)
                     self.scene_pid = self.compositor.getCurrentSceneFocusProcess() or None
+                    self.scene_state = _setting(lambda: openvr.VRApplications().getSceneApplicationState())
+                    if metadata["headset_connected"]:
+                        self.connected_before = True
                 except RUNTIME_ERRORS:
                     events.extend(self.close(now))
             if metadata != self.details:
                 self.details = metadata
                 events.append(("steamvr", metadata))
 
+        events.extend(self._update_phase(now))
         if self.compositor is not None and self.details and self.details.get("headset_connected"):
             try:
-                timings = (openvr.Compositor_FrameTiming * 128)()
+                timings = (openvr.Compositor_FrameTiming * FRAME_HISTORY_SIZE)()
                 timings[0].m_nSize = sizeof(openvr.Compositor_FrameTiming)
+                before = time.monotonic()
                 count, timings = self.compositor.getFrameTimings(timings)
+                after = time.monotonic()
                 hz = self.details.get("refresh_hz")
-                events.extend(self.history.consume(timings[:min(count, len(timings))], now, 1000 / hz if hz else None))
+                events.extend(self.history.consume(
+                    timings[:min(count, len(timings))], now, 1000 / hz if hz else None,
+                    observed_at=after, poll_duration=after - before, phase_at=self._phase_at,
+                ))
+                events.extend(self._update_phase(now))
             except RUNTIME_ERRORS:
                 events.extend(self.close(now))
                 self.details = self.initial_metadata()
                 events.append(("steamvr", self.details))
-        elif self.history.last is not None:
+                events.extend(self._update_phase(now))
+        elif self.history.state not in (None, "headset_unavailable"):
             events.extend(self.history.flush(now))
-            self.history = FrameHistory()
-            events.append(("frame_status", {"state": "headset_unavailable", "available": False}))
+            self.history.anchors.clear()
+            events.extend(self.history._status("headset_unavailable"))
         return events
 
     def close(self, now: float | None = None, *, emit_status: bool = True) -> list[tuple[str, dict]]:
         events = self.history.flush(time.monotonic() if now is None else now)
         if emit_status and self.history.state is not None:
             events.append(("frame_status", {"state": "unavailable", "available": False}))
-        self.history = FrameHistory()
+        self.history.anchors.clear()
         if self.system is not None:
             openvr.shutdown()
-        self.system = self.compositor = self.scene_pid = None
+        self.system = self.compositor = self.scene_pid = self.scene_state = None
         return events

@@ -1,6 +1,8 @@
 """Terminal-friendly views shared with the desktop interface."""
 
-from .analysis import FRAME_KEYS, GIB, METRICS, Report
+from collections import Counter
+
+from .analysis import ACTIVE_PHASES, FRAME_KEYS, GIB, METRICS, PHASE_NAMES, Report
 
 
 def _format(value) -> str:
@@ -15,7 +17,8 @@ def _format(value) -> str:
 
 def _device_text(gpu: dict) -> str:
     base = " ".join(_format(gpu.get(key)) for key in ("vendor", "model_id", "driver", "driver_version"))
-    components = [gpu.get(key) for key in ("reported_model_name", "vulkan_driver", "vulkan_driver_info")]
+    components = [gpu.get(key) for key in ("drm_card", "pci_address", "reported_model_name",
+                                           "vulkan_driver", "vulkan_driver_info")]
     return " | ".join([base, *(item for item in components if item)])
 
 
@@ -77,16 +80,35 @@ def render_report(report: Report) -> str:
         lines.append("  Frame percentiles use histogram estimates. Network rates and frame cadence are time-weighted.")
     else:
         lines.append("  No valid measurements.")
-    if report.frame_counts:
-        lines.append("\nCompositor counts")
+    legacy = report.header["schema_version"] == 1
+    if legacy:
+        lines.append("\nSchema 1: phase unknown. Stored frame aggregates may contain duplicates and cannot be reconstructed.")
+    else:
+        lines.append("\nFrame metrics above cover active VR applications and confirmed Steam Link connections. "
+                     "GPU, memory and adapter metrics cover the session.")
+    if report.phase_times or report.phase_counts:
+        lines.append("\nVR phases and compositor measurements")
         headings = {
-            "count": "sampled frames", "missed_indices": "missing frame indices",
-            "reprojection": "frames with reprojection", "dropped": "reported dropped frames",
-            "repeated": "extra presentations", "late": "mis-presentations", "over_budget": "GPU over budget",
-            "compositor_cpu_over_budget": "compositor CPU over budget",
+            "count": "sampled frames", "missed_indices": "uncaptured frame indices",
+            "previous_frame_scanouts": "additional scanouts of the previous frame",
+            "reprojection": "frames with reprojection evidence", "extra_presentations": "extra presentations",
+            "mis_presentations": "mis-presentations", "over_budget": "total GPU render time over budget",
+            "compositor_cpu_over_budget": "compositor CPU submission time over budget",
             "flagged_frames": "flagged frames", "detailed_frames": "flagged frames saved in detail",
         }
-        lines.extend(f"  {headings[key]}  {value}" for key, value in report.frame_counts.items())
+        for phase in sorted(report.phase_times.keys() | report.phase_counts.keys()):
+            seconds = report.phase_times[phase]
+            if seconds == 0 and not report.phase_counts.get(phase):
+                continue
+            lines.append(f"  {PHASE_NAMES.get(phase, phase)} ({seconds:.1f} s observed phase)")
+            counts = report.phase_counts.get(phase, {})
+            lines.extend(f"    {label}  {counts[key]}" for key, label in headings.items() if key in counts)
+            for name, stats in report.phase_metrics.get(phase, {}).items():
+                p95, p99 = stats.percentiles((0.95, 0.99))
+                lines.append(f"    {name}  avg {stats.mean:.2f} | P95 {p95:.2f} | P99 {p99:.2f} | max {stats.maximum:.2f}")
+    if report.gpu_sources:
+        lines.append("\nGPU metric sources")
+        lines.extend(f"  {key}  {', '.join(sorted(sources))}" for key, sources in sorted(report.gpu_sources.items()))
     if report.network_counts:
         lines.append("\nAdapter coverage")
         lines.append(f"  Valid intervals {report.network_counts['valid']} | Invalid intervals {report.network_counts['invalid']}")
@@ -119,15 +141,20 @@ def render_report(report: Report) -> str:
     if report.biggest_frames:
         lines.append("\nLongest flagged frames")
         for at, frame in report.biggest_frames:
-            lines.append(f"  +{at:.3f} s   frame {frame['frame_index']:>8} "
+            phase = PHASE_NAMES.get(frame.get("phase"), "Activity unknown")
+            lines.append(f"  ~{at:.1f} s   frame {frame['frame_index']:>8} "
                          f" | GPU {_format(frame.get('gpu_ms'))} ms"
-                         f" | client interval {_format(frame.get('client_interval_ms'))} ms")
-    if report.busiest_windows:
-        lines.append("\nMost detailed frame anomalies per 10 s window")
-        lines.extend(f"  +{start}s–{start + 10}s  {count}" for start, count in report.busiest_windows)
-    if report.correlations:
-        lines.append("\nTemporal overlaps with frame anomalies (saved detail)")
-        lines.extend(f"  {name.replace('_', ' '):<36} {count}" for name, count in report.correlations.most_common())
+                         f" | client interval {_format(frame.get('client_interval_ms'))} ms | {phase}")
+    if report.phase_windows:
+        lines.append("\nMost detailed frame anomalies per 10 s window (estimated time)")
+        for phase, windows in sorted(report.phase_windows.items()):
+            lines.append(f"  {PHASE_NAMES.get(phase, phase)}")
+            lines.extend(f"    +{start}s–{start + 10}s  {count}" for start, count in windows.most_common(5))
+    if report.phase_correlations:
+        lines.append("\nTemporal overlaps (count of detailed frames, estimated time)")
+        for phase, matches in sorted(report.phase_correlations.items()):
+            lines.append(f"  {PHASE_NAMES.get(phase, phase)}")
+            lines.extend(f"    {name.replace('_', ' '):<36} {count}" for name, count in matches.most_common())
     return "\n".join(lines)
 
 
@@ -164,10 +191,18 @@ def render_compare(left: Report, right: Report) -> str:
         lines.append(f"GPU {label}  " + (" | ".join(map(_device_text, report.gpu_devices)) or "unknown"))
         observed = ", ".join(source for source, valid in sorted(report.sources.items()) if True in valid)
         lines.append(f"Available sources {label}  {observed or 'none'}")
+    a_counts, b_counts = (sum((report.phase_counts.get(phase, Counter()) for phase in ACTIVE_PHASES), Counter())
+                          for report in (left, right))
+    comparable_frame_phases = a_counts["count"] > 0 and b_counts["count"] > 0
     equal_refresh = _same_value(_runtime_series(left, "refresh_hz"), _runtime_series(right, "refresh_hz"))
-    gpu_pair = tuple(tuple((g.get("vendor"), g.get("model_id")) for g in report.gpu_devices) for report in (left, right))
-    equal_gpu = (len(gpu_pair[0]) == len(gpu_pair[1]) == 1
-                 and all(gpu_pair[0][0]) and gpu_pair[0] == gpu_pair[1])
+    a_gpus, b_gpus = left.gpu_devices, right.gpu_devices
+    equal_gpu = False
+    if len(a_gpus) == len(b_gpus) == 1:
+        a_gpu, b_gpu = a_gpus[0], b_gpus[0]
+        identity = ("vendor", "model_id")
+        if a_gpu.get("pci_address") and b_gpu.get("pci_address"):
+            identity += ("pci_address",)
+        equal_gpu = all(a_gpu.get(key) and a_gpu[key] == b_gpu.get(key) for key in identity)
     same_adapter_type = len(left.network_types) == len(right.network_types) == 1 and left.network_types == right.network_types
     gpu_labels = {label for label, _ in METRICS["gpu"].values()}
     frame_labels = set(FRAME_KEYS.values()) | {"Compositor frame cadence (FPS)"}
@@ -178,6 +213,8 @@ def render_compare(left: Report, right: Report) -> str:
         reason = ""
         if a_value is None or b_value is None:
             reason = "missing coverage"
+        elif name in frame_labels and not comparable_frame_phases:
+            reason = "active phase unverified"
         elif name in frame_labels and not equal_refresh:
             reason = "refresh differs or is unknown"
         elif name in gpu_labels and not equal_gpu:
@@ -191,14 +228,15 @@ def render_compare(left: Report, right: Report) -> str:
         for name in sorted(frame_labels & (left.metrics.keys() | right.metrics.keys()) - {"Compositor frame cadence (FPS)"}):
             stats = [report.metrics.get(name) for report in (left, right)]
             values = [item.percentiles((0.95, 0.99)) if item is not None else [None, None] for item in stats]
-            delta = f"{values[1][1] - values[0][1]:+.2f}" if equal_refresh and all(item is not None for item in stats) else "—"
+            delta = f"{values[1][1] - values[0][1]:+.2f}" if comparable_frame_phases and equal_refresh and all(item is not None for item in stats) else "—"
             lines.append(f"  {name:<35} P95 {_format(values[0][0]):>7}/{_format(values[1][0]):<7}"
                          f"  P99 {_format(values[0][1]):>7}/{_format(values[1][1]):<7}  Δ P99 {delta}")
-    if left.frame_counts or right.frame_counts:
-        lines.append("\nCompositor events per 1,000 observed frames")
-        for key in ("dropped", "repeated", "reprojection", "late", "over_budget", "compositor_cpu_over_budget"):
-            a = left.frame_counts[key] * 1000 / left.frame_counts["count"] if left.frame_counts["count"] else None
-            b = right.frame_counts[key] * 1000 / right.frame_counts["count"] if right.frame_counts["count"] else None
+    if comparable_frame_phases:
+        lines.append("\nCompositor events per 1,000 observed active frames")
+        for key in ("previous_frame_scanouts", "extra_presentations", "reprojection", "mis_presentations",
+                    "over_budget", "compositor_cpu_over_budget"):
+            a = a_counts[key] * 1000 / a_counts["count"]
+            b = b_counts[key] * 1000 / b_counts["count"]
             lines.append(f"  {key.replace('_', ' '):<30} {_format(a):>10}  {_format(b):>10}")
     if any(name.startswith("Adapter") for name in left.metrics.keys() | right.metrics.keys()):
         lines.append("Adapter values describe total interface traffic. Session files identify adapter types only.")
