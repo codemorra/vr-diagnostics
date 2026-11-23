@@ -95,12 +95,12 @@ def test_compositor_deduplicates_history_reports_gaps_and_tracks_frame_details()
     a, b, c = frame(10, 1), frame(11, 1.01, 12, 4), frame(14, 1.04, 5, 1)
     assert history.consume([a], 50, 10)[0][1]["available"] is False
     result = history.consume([a, b, c], 50.1, 10)
-    assert [name for name, _ in result] == ["frame_status", "frame_anomaly", "frame_gap", "frame_anomaly"]
-    assert result[1][1]["over_budget"] and not result[1][1]["reprojected"]
-    assert result[2][1]["missing_frames"] == 2
-    assert result[3][1]["reprojected"]
+    assert [name for name, _ in result] == ["frame_status", "frame_gap"]
+    assert result[1][1]["missing_frames"] == 2
     assert history.consume([a, b, c], 50.2, 10) == []
-    summary = history.flush(50.3)[0][1]
+    (_, summary), (_, spike), (_, reprojection) = history.flush(50.3)
+    assert spike["over_budget"] and not spike["reprojected"]
+    assert reprojection["reprojected"]
     assert summary["count"] == 2
     assert summary["metrics"]["gpu_ms"]["max"] == 12
     assert summary["duration_seconds"] == pytest.approx(0.01)
@@ -120,3 +120,110 @@ def test_drm_process_parses_resident_vram_and_deduplicates_fds(tmp_path):
     for fd in ("1", "2"):
         (fdinfo / fd).write_text(text)
     assert drm_process(42, device, tmp_path) == {"vram_bytes": 5 * 2**20, "counters": {"1/enc": 2000}}
+
+
+
+def test_dense_frame_anomalies_keep_counts_and_peaks():
+    history = FrameHistory()
+    history.consume([frame(0, 1)], 60, 10)
+    more = [frame(index, 1 + index / 120, gpu=30 if index == 8 else 11) for index in range(1, 41)]
+    history.consume(more, 60.34, 10)
+    results = history.flush(60.5)
+    _, data = results[0]
+    assert data["flagged_frames"] == 40
+    assert data["detailed_frames"] == 6
+    assert 8 in {sample["frame_index"] for _, sample in results[1:]}
+
+
+def test_steam_link_automatic_mode_skips_saved_manual_values(monkeypatch):
+    from types import SimpleNamespace
+
+    from vr_diagnostics.sources.steamvr import runtime_details
+
+    system = SimpleNamespace(
+        isTrackedDeviceConnected=lambda _index: True,
+        getStringTrackedDeviceProperty=lambda *_: "Runtime Headset",
+        getFloatTrackedDeviceProperty=lambda *_: 90,
+        getRecommendedRenderTargetSize=lambda: [1000, 1100],
+    )
+    monkeypatch.setattr(openvr, "VRDriverManager", lambda: SimpleNamespace(
+        getDriverCount=lambda: 1, getDriverName=lambda _: "vrlink",
+    ))
+
+    def unexpected_manual_setting(*args):
+        pytest.fail(f"Automatic mode accessed a saved manual value: {args}")
+
+    monkeypatch.setattr(openvr, "VRSettings", lambda: SimpleNamespace(
+        getBool=lambda *_: 1, getInt32=unexpected_manual_setting,
+    ))
+    details = runtime_details(system)
+    assert details["runtime_reported_headset_model"] == "Runtime Headset"
+    assert details["hardware_headset_model"] is None
+    assert details["streaming"]["bitrate_mode"] == "automatic"
+    assert details["streaming"]["configured_target_mbps"] is None
+    assert details["streaming"]["configured_encoded_width"] is None
+
+
+def test_process_growth_is_measured_without_recording_paths(monkeypatch):
+    from types import SimpleNamespace
+
+    from vr_diagnostics.sources import memory
+
+    mib = 2**20
+    monkeypatch.setattr(memory.psutil, "virtual_memory", lambda: SimpleNamespace(total=10*mib, available=8*mib))
+    monkeypatch.setattr(memory.psutil, "swap_memory", lambda: SimpleNamespace(total=0, used=0))
+    process = SimpleNamespace(
+        pid=987654, exe=lambda: "/home/private/bin/vr_app", is_running=lambda: True,
+        memory_full_info=lambda: SimpleNamespace(uss=mib),
+    )
+    monkeypatch.setattr(memory.psutil, "process_iter", lambda *_args, **_kwargs: [process])
+    source = memory.Memory(
+        Settings(memory_growth_mib=1, memory_growth_percent=10, memory_growth_seconds=3),
+        SimpleNamespace(device=lambda: None), lambda: process.pid,
+    )
+    for index in range(4):
+        process.info = {"name": "vr_app", "create_time": 123, "memory_info": SimpleNamespace(rss=(1+index)*mib)}
+        rows = source.sample(index)
+    assert rows[0][1]["processes"][0]["role"] == "vr_application"
+    assert "/home/private" not in json.dumps(rows)
+    assert rows[1][1] == {"kind": "sustained_growth", "metric": "rss_bytes", "pid": process.pid,
+                          "bytes": 3*mib, "duration_seconds": 3}
+
+
+def test_vulkan_metadata_matches_pci_model_without_recording_full_output(monkeypatch):
+    from vr_diagnostics.sources import gpu
+
+    summary = """Devices:
+GPU0:
+    vendorID = 0x1002
+    deviceID = 0x1234
+    deviceName = Example GPU
+    driverName = radv
+    driverInfo = Mesa 26.3.1
+    driverPath = /home/private/example.so
+GPU1:
+    vendorID = 0x8086
+    deviceID = 0x4321
+    deviceName = Another GPU
+    driverInfo = /home/private/example.so
+"""
+    monkeypatch.setattr(gpu, "command", lambda *_args, **_kwargs: summary)
+    devices = gpu.vulkan_devices()
+    assert devices[("0x1002", "0x1234")]["vulkan_driver_info"] == "Mesa 26.3.1"
+    assert "vulkan_driver_info" not in devices[("0x8086", "0x4321")]
+
+
+@pytest.mark.parametrize(("branch", "channel"), [("public", "stable"), ("beta", "beta"), ("private", None)])
+def test_manifest_uses_mounted_branch_and_rejects_build_newer_than_process(tmp_path, branch, channel):
+    manifest = tmp_path / "appmanifest.acf"
+    manifest.write_text(
+        '"AppState" {\n'
+        '  "buildid" "12345"\n'
+        '  "LastUpdated" "75"\n'
+        '  "UserConfig" { "BetaKey" "unmounted" }\n'
+        f'  "MountedConfig" {{ "BetaKey" "{branch}" }}\n'
+        '}\n'
+    )
+    installation = Installation(None, None, manifest)
+    assert installation.metadata(100) == {"build_id": "12345", "channel": channel}
+    assert installation.metadata(70) == {"build_id": None, "channel": None}

@@ -20,6 +20,7 @@ STEAMVR_APP_ID = "250820"
 RUNTIME_ERRORS = (openvr.OpenVRError, OSError, ValueError)
 HISTOGRAM_STEP_MS = 0.25
 HISTOGRAM_MAX_BIN = 400
+MAX_DETAILED_FRAMES = 6
 FRAME_METRICS = {
     "gpu_ms": "m_flTotalRenderGpuMs",
     "compositor_gpu_ms": "m_flCompositorRenderGpuMs",
@@ -190,6 +191,7 @@ class FrameHistory:
     def __init__(self):
         self.last = None
         self.pending = []
+        self.anomalies = []
         self.gaps = 0
         self.anchor = None
         self.last_progress = None
@@ -211,7 +213,8 @@ class FrameHistory:
             self.anchor = None
             self.last_progress = None
             return events + self._status("waiting_for_new_frames")
-        fresh = [frame for frame in frames if frame.m_flSystemTimeInSeconds > self.last[0]]
+        fresh = [frame for frame in frames if frame.m_flSystemTimeInSeconds > self.last[0]
+                 and frame.m_nFrameIndex != self.last[1]]
         if not fresh:
             if self.last_progress is not None and now - self.last_progress > 0.5:
                 events.extend(self.flush(now))
@@ -230,6 +233,8 @@ class FrameHistory:
             if stamp <= self.last[0]:
                 continue
             steps = (index - self.last[1]) % (1 << 32)
+            if steps == 0:
+                continue
             frame_seconds = stamp - self.last[0]
             estimate = min(now, stamp + self.anchor)
             self.last = stamp, index
@@ -245,18 +250,21 @@ class FrameHistory:
             repeated = max(0, frame.m_nNumFramePresents - 1)
             late = frame.m_nNumMisPresented
             over = budget_ms is not None and frame_data.get("gpu_ms", -1) > budget_ms
+            compositor_cpu_over = budget_ms is not None and frame_data.get("compositor_cpu_ms", -1) > budget_ms
             client_late = budget_ms is not None and frame_data.get("client_interval_ms", -1) > budget_ms * 1.2
             self.pending.append({
                 "at": estimate, "metrics": frame_data, "budget_ms": budget_ms, "reprojection": reprojected,
                 "dropped": dropped, "repeated": repeated, "late": late, "over_budget": over,
+                "compositor_cpu_over_budget": compositor_cpu_over,
                 "consecutive_seconds": frame_seconds if consecutive else 0,
             })
-            if over or client_late or reprojected or dropped or late or frame_data.get("present_block_ms", 0) > 2:
-                events.append(("frame_anomaly", {
+            if (over or compositor_cpu_over or client_late or reprojected or dropped or late
+                    or frame_data.get("present_block_ms", 0) > 2):
+                self.anomalies.append((estimate, {
                     **frame_data, "frame_index": index, "budget_ms": budget_ms,
-                    "over_budget": over, "reprojected": reprojected, "dropped": dropped,
+                    "over_budget": over, "compositor_cpu_over_budget": compositor_cpu_over,
+                    "reprojected": reprojected, "dropped": dropped,
                     "repeated": repeated, "mis_presented": late,
-                    "offset_seconds": round(estimate - now, 6),
                     "timing_basis": "estimated_from_poll",
                 }))
         if self.pending and (now - self.pending[0]["at"] >= 0.5 or len(self.pending) >= 250):
@@ -288,9 +296,32 @@ class FrameHistory:
                 "end_offset_seconds": max(frame["at"] for frame in frames) - now,
                 "budget_ms": frames[-1]["budget_ms"]}
         data.update({key: sum(frame[key] for frame in frames)
-                     for key in ("reprojection", "dropped", "repeated", "late", "over_budget")})
+                     for key in ("reprojection", "dropped", "repeated", "late", "over_budget",
+                                 "compositor_cpu_over_budget")})
+        anomalies, self.anomalies = self.anomalies, []
+        detailed = self._select_anomalies(anomalies)
+        data.update(flagged_frames=len(anomalies), detailed_frames=len(detailed),
+                    bin_width_ms=HISTOGRAM_STEP_MS)
         self.gaps = 0
-        return [("frames", data)]
+        return [("frames", data), *[
+            ("frame_anomaly", {**detail, "offset_seconds": round(at - now, 6)})
+            for at, detail in detailed
+        ]]
+
+    @staticmethod
+    def _select_anomalies(anomalies: list) -> list:
+        if len(anomalies) <= MAX_DETAILED_FRAMES:
+            return anomalies
+        # Keep onset and the peaks of each independent timing or presentation metric.
+        chosen = {0}
+        for field in ("gpu_ms", "client_interval_ms", "compositor_cpu_ms", "present_block_ms", "dropped"):
+            peak = max(range(len(anomalies)), key=lambda index: anomalies[index][1].get(field, 0))
+            chosen.add(peak)
+        for index in range(len(anomalies) - 1, -1, -1):
+            if len(chosen) == MAX_DETAILED_FRAMES:
+                break
+            chosen.add(index)
+        return [anomalies[index] for index in sorted(chosen)]
 
 
 def current_server():
@@ -317,7 +348,8 @@ class SteamVR:
 
     def initial_metadata(self) -> dict:
         return {"available": False, "version": None, **self.installation.metadata(),
-                "runtime": None, "hardware_headset_model": None}
+                "runtime": None, "hardware_headset_model": None,
+                "installation_detected": self.installation.runtime is not None}
 
     def sample(self, now: float) -> list[tuple[str, dict]]:
         events = []
@@ -348,7 +380,15 @@ class SteamVR:
                     reported = self.system.getRuntimeVersion()
                     version = reported if isinstance(reported, str) and re.fullmatch(r"\d+(?:\.\d+){1,4}", reported) else None
                     metadata.update(runtime_details(self.system), available=True, version=version, runtime="OpenVR / SteamVR")
-                    metadata.update(self.installation.metadata(identity[1]))
+                    same_installation = None
+                    if executable and self.installation.runtime:
+                        same_installation = Path(executable).resolve().is_relative_to(
+                            self.installation.runtime.resolve())
+                    metadata["installation_matches_runtime"] = same_installation
+                    if same_installation is True:
+                        metadata.update(self.installation.metadata(identity[1]))
+                    else:
+                        metadata.update(build_id=None, channel=None)
                     self.scene_pid = self.compositor.getCurrentSceneFocusProcess() or None
                 except RUNTIME_ERRORS:
                     events.extend(self.close(now))
@@ -373,9 +413,9 @@ class SteamVR:
             events.append(("frame_status", {"state": "headset_unavailable", "available": False}))
         return events
 
-    def close(self, now: float | None = None) -> list[tuple[str, dict]]:
+    def close(self, now: float | None = None, *, emit_status: bool = True) -> list[tuple[str, dict]]:
         events = self.history.flush(time.monotonic() if now is None else now)
-        if self.history.state is not None:
+        if emit_status and self.history.state is not None:
             events.append(("frame_status", {"state": "unavailable", "available": False}))
         self.history = FrameHistory()
         if self.system is not None:

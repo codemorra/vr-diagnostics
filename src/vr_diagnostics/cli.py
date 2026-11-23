@@ -99,7 +99,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _config(args)
         else:
             parser.print_help()
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"{parser.prog}: {error}", file=sys.stderr)
         return 1
     return 0

@@ -121,9 +121,35 @@ def _sysfs_metrics(gpu: GPU) -> dict:
     return {key: value for key, value in values.items() if value is not None}
 
 
+def vulkan_devices() -> dict:
+    """Read Vulkan driver information once, retaining only unambiguous model matches."""
+    output = command("vulkaninfo", "--summary", timeout=1.5)
+    if not output:
+        return {}
+    matches = {}
+    for section in re.split(r"^GPU\d+:\s*$", output, flags=re.MULTILINE)[1:]:
+        values = dict(re.findall(r"^\s*(vendorID|deviceID|deviceName|driverName|driverInfo)"
+                                 r"[^\S\n]*=[^\S\n]*([^\n]+)", section, re.MULTILINE))
+        key = tuple(values.get(name, "").strip().lower() for name in ("vendorID", "deviceID"))
+        if not all(re.fullmatch(r"0x[0-9a-f]{4,8}", part) for part in key):
+            continue
+        metadata = {}
+        for field, label in (("deviceName", "reported_model_name"), ("driverName", "vulkan_driver"),
+                             ("driverInfo", "vulkan_driver_info")):
+            value = values.get(field, "").strip()
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .+_()\-]{0,119}", value):
+                metadata[label] = value
+        if key not in matches:
+            matches[key] = metadata
+        elif matches[key] != metadata:
+            matches[key] = {}
+    return matches
+
+
 class Graphics:
     def __init__(self, selection: str):
         self.selection = selection
+        self.vulkan = None
 
     def device(self) -> GPU | None:
         return select_gpu(gpus(), self.selection)
@@ -132,10 +158,13 @@ class Graphics:
         gpu = self.device()
         if gpu is None:
             return [("gpu", {"available": False})]
+        if self.vulkan is None:
+            self.vulkan = vulkan_devices()
         metrics = _sysfs_metrics(gpu)
         if gpu.vendor == "NVIDIA":
             metrics.update(_nvidia_metrics(gpu))
-        return [("gpu", {"available": bool(metrics), "device": gpu.metadata(), **metrics})]
+        device = {**gpu.metadata(), **self.vulkan.get((gpu.vendor_id, gpu.model_id), {})}
+        return [("gpu", {"available": bool(metrics), "device": device, **metrics})]
 
 
 def drm_process(pid: int, gpu: GPU, proc: Path = Path("/proc")) -> dict:
@@ -146,7 +175,7 @@ def drm_process(pid: int, gpu: GPU, proc: Path = Path("/proc")) -> dict:
             text = read_text(entry)
             if not text:
                 continue
-            info = dict(line.split(":\t", 1) for line in text.splitlines() if ":\t" in line)
+            info = {key: value.strip() for key, _, value in (line.partition(":") for line in text.splitlines())}
             if info.get("drm-pdev", "").strip() == gpu.device.name and info.get("drm-client-id"):
                 clients[info["drm-client-id"].strip()] = info
     except OSError:
@@ -163,7 +192,7 @@ def drm_process(pid: int, gpu: GPU, proc: Path = Path("/proc")) -> dict:
                 if match:
                     observed_memory = True
                     memory += int(match[1]) * (1024 if match[2] == "KiB" else 2**20)
-            elif re.fullmatch(r"drm-engine-(?:enc(?:ode)?|dec(?:ode)?|video)\d*", key):
+            elif re.fullmatch(r"drm-engine-(?:enc(?:ode)?|dec(?:ode)?|video(?:-enhance)?)\d*", key):
                 match = re.fullmatch(r"\s*(\d+)\s+ns", value)
                 if match:
                     engines[f"{client}/{key.removeprefix('drm-engine-')}"] = int(match[1])

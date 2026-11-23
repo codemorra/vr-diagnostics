@@ -45,8 +45,10 @@ def adapters(root: Path = NET) -> list[Adapter]:
 
 def select_adapter(options: list[Adapter], name: str, usb_id: str) -> Adapter | None:
     if name:
-        return next((a for a in options if a.path.name == name and
-                     (not usb_id or a.usb_id == usb_id.lower())), None)
+        named = next((a for a in options if a.path.name == name and
+                      (not usb_id or a.usb_id == usb_id.lower())), None)
+        if named or not usb_id:
+            return named
     if usb_id:
         options = [a for a in options if a.usb_id == usb_id.lower()]
     if len(options) == 1:
@@ -87,13 +89,22 @@ class Network:
         self.settings = settings
         self.root = root
         self.previous = None
+        self.identity = None
+        self.pinned_device = None
         self.wireless_previous = {}
         self.wireless_at = -float("inf")
         self.previous_tx = None
 
     def sample(self, now: float) -> list[tuple[str, dict]]:
-        adapter = select_adapter(adapters(self.root), self.settings.network_adapter,
-                                 self.settings.network_usb_id)
+        inventory = adapters(self.root)
+        adapter = select_adapter(inventory, self.settings.network_adapter, self.settings.network_usb_id)
+        if self.pinned_device:
+            index, physical = self.pinned_device
+            renamed = next((option for option in inventory if option.index == index
+                            and (option.path / "device").resolve() == physical), None)
+            adapter = renamed or adapter
+        if adapter and self.settings.network_adapter:
+            self.pinned_device = adapter.index, (adapter.path / "device").resolve()
         if adapter is None:
             events = [("network_event", {"kind": "adapter_unavailable"})] if self.previous else []
             self.previous = None
@@ -108,6 +119,10 @@ class Network:
         data = {"available": True, "scope": "adapter", "adapter_type": adapter.kind,
                 "connected": connected, "valid": False}
         events = []
+        if self.previous is None and self.identity is not None:
+            kind = "adapter_changed" if self.identity != identity else "adapter_available"
+            events.append(("network_event", {"kind": kind}))
+        self.identity = identity
         if self.previous:
             last_identity, last_time, last_state, last_changes, last_tx, last_rx = self.previous
             duration = now - last_time

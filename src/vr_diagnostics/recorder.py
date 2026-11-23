@@ -86,9 +86,11 @@ def live_status(latest: dict) -> str:
         return f"{value / scale:.1f}{unit}" if value is not None else "—"
 
     render_time = frames.get("metrics", {}).get("gpu_ms")
+    cadence = frames["consecutive_frames"] / frames["duration_seconds"] if frames.get("duration_seconds") else None
     return (
         f"SteamVR {steam.get('version') or ('connected' if steam.get('available') else 'waiting')}"
         f" | frames {format_value(render_time['max'] if render_time else None, unit=' ms peak')}"
+        f" / {format_value(cadence, unit=' FPS')}"
         f" | adapter TX/RX {format_value(network.get('tx_mbps'))}/{format_value(network.get('rx_mbps'), unit=' Mbps')}"
         f" | GPU {format_value(gpu.get('gpu_percent'), unit='%')}"
         f" | video {format_value(gpu.get('video_percent'), unit='%')}"
@@ -160,6 +162,10 @@ def record(settings: Settings, *, session_id: str | None = None, status: bool = 
                 for event, data in result.entries:
                     session.write(event, data, at=result.at, timestamp=result.timestamp)
                     latest[event] = data
+                    if event == "source_error":
+                        latest.pop(data["source"], None)
+                        if data["source"] == "steamvr":
+                            latest.pop("frame_status", None)
                     if event == "source_error" and status:
                         print(f"{data['source']} unavailable ({data['error_type']})", file=sys.stderr, flush=True)
 
@@ -193,7 +199,7 @@ def record(settings: Settings, *, session_id: str | None = None, status: bool = 
                 if task.pending:
                     write(task.collect())
             now = time.monotonic()
-            write(Observation(now, utc_timestamp(), steam.close(now)))
+            write(Observation(now, utc_timestamp(), steam.close(now, emit_status=False)))
             write_markers()
             session.finish()
         if status:

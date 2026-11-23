@@ -14,7 +14,9 @@ def _format(value) -> str:
 
 
 def _device_text(gpu: dict) -> str:
-    return " ".join(_format(gpu.get(key)) for key in ("vendor", "model_id", "driver", "driver_version"))
+    base = " ".join(_format(gpu.get(key)) for key in ("vendor", "model_id", "driver", "driver_version"))
+    components = [gpu.get(key) for key in ("reported_model_name", "vulkan_driver", "vulkan_driver_info")]
+    return " | ".join([base, *(item for item in components if item)])
 
 
 def _stream_value(runtime: dict, key: str):
@@ -41,6 +43,8 @@ def render_report(report: Report) -> str:
             f" | Refresh {_format(runtime.get('refresh_hz'))} Hz"
             f" | Recommended size per eye {_format(runtime.get('recommended_eye_size'))}"
         )
+        if runtime.get("installation_matches_runtime") is False:
+            lines.append("  The discovered SteamVR installation differs from the running installation.")
         if runtime.get("streaming"):
             lines.append(
                 f"  Steam Link configuration  |  Bitrate mode {_format(_stream_value(runtime, 'bitrate_mode'))}"
@@ -58,7 +62,9 @@ def render_report(report: Report) -> str:
     lines.append("\nSources observed")
     for key, states in sorted(report.sources.items()):
         state = "available" if states == {True} else "intermittent" if True in states else "unavailable"
-        lines.append(f"  {key:<18} {state}")
+        counts = report.coverage.get(key)
+        coverage = " · " + ", ".join(f"{name} {count}" for name, count in counts.items()) if counts else ""
+        lines.append(f"  {key:<18} {state}{coverage}")
     lines.append("\nMetrics")
     if report.metrics:
         lines.append(f"  {'Metric':<35} {'Count':>8} {'Mean':>9} {'Min':>9} "
@@ -77,6 +83,8 @@ def render_report(report: Report) -> str:
             "count": "sampled frames", "missed_indices": "missing frame indices",
             "reprojection": "frames with reprojection", "dropped": "reported dropped frames",
             "repeated": "extra presentations", "late": "mis-presentations", "over_budget": "GPU over budget",
+            "compositor_cpu_over_budget": "compositor CPU over budget",
+            "flagged_frames": "flagged frames", "detailed_frames": "flagged frames saved in detail",
         }
         lines.extend(f"  {headings[key]}  {value}" for key, value in report.frame_counts.items())
     if report.network_counts:
@@ -115,10 +123,10 @@ def render_report(report: Report) -> str:
                          f" | GPU {_format(frame.get('gpu_ms'))} ms"
                          f" | client interval {_format(frame.get('client_interval_ms'))} ms")
     if report.busiest_windows:
-        lines.append("\nMost frame anomalies per 10 s window")
+        lines.append("\nMost detailed frame anomalies per 10 s window")
         lines.extend(f"  +{start}s–{start + 10}s  {count}" for start, count in report.busiest_windows)
     if report.correlations:
-        lines.append("\nTemporal overlaps with frame anomalies")
+        lines.append("\nTemporal overlaps with frame anomalies (saved detail)")
         lines.extend(f"  {name.replace('_', ' '):<36} {count}" for name, count in report.correlations.most_common())
     return "\n".join(lines)
 
@@ -178,9 +186,17 @@ def render_compare(left: Report, right: Report) -> str:
             reason = "adapter type differs or is unknown"
         delta = reason or f"{b_value - a_value:+.2f}"
         lines.append(f"  {name:<35} {_format(a_value):>10} {_format(b_value):>10}   {delta}")
+    if any(name in left.metrics or name in right.metrics for name in frame_labels):
+        lines.append("\nFrame timing percentiles (approximate)")
+        for name in sorted(frame_labels & (left.metrics.keys() | right.metrics.keys()) - {"Compositor frame cadence (FPS)"}):
+            stats = [report.metrics.get(name) for report in (left, right)]
+            values = [item.percentiles((0.95, 0.99)) if item is not None else [None, None] for item in stats]
+            delta = f"{values[1][1] - values[0][1]:+.2f}" if equal_refresh and all(item is not None for item in stats) else "—"
+            lines.append(f"  {name:<35} P95 {_format(values[0][0]):>7}/{_format(values[1][0]):<7}"
+                         f"  P99 {_format(values[0][1]):>7}/{_format(values[1][1]):<7}  Δ P99 {delta}")
     if left.frame_counts or right.frame_counts:
         lines.append("\nCompositor events per 1,000 observed frames")
-        for key in ("dropped", "repeated", "reprojection", "late", "over_budget"):
+        for key in ("dropped", "repeated", "reprojection", "late", "over_budget", "compositor_cpu_over_budget"):
             a = left.frame_counts[key] * 1000 / left.frame_counts["count"] if left.frame_counts["count"] else None
             b = right.frame_counts[key] * 1000 / right.frame_counts["count"] if right.frame_counts["count"] else None
             lines.append(f"  {key.replace('_', ' '):<30} {_format(a):>10}  {_format(b):>10}")

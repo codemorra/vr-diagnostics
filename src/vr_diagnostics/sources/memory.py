@@ -1,6 +1,7 @@
 """Host memory, privacy-filtered processes and sustained growth detection."""
 
 from collections import defaultdict
+import getpass
 import heapq
 import os
 import re
@@ -20,6 +21,11 @@ class Memory:
         self.scene_pid = scene_pid
         self.growth = {}
         self.engines = {}
+        self.redacted_names = {os.uname().nodename.casefold()}
+        try:
+            self.redacted_names.add(getpass.getuser().casefold())
+        except OSError:
+            pass
 
     def sample(self, now: float) -> list[tuple[str, dict]]:
         ram = psutil.virtual_memory()
@@ -53,12 +59,13 @@ class Memory:
             if name is None:
                 try:
                     executable = os.path.basename(process.exe())
-                    if re.fullmatch(r"[A-Za-z0-9_-]+(?:\.exe)?", executable, re.IGNORECASE):
+                    if (executable.casefold().removesuffix(".exe") not in self.redacted_names
+                            and re.fullmatch(r"[A-Za-z0-9_-]+(?:\.exe)?", executable, re.IGNORECASE)):
                         name = executable
                 except (psutil.AccessDenied, psutil.NoSuchProcess):
                     pass
             rss = process.info["memory_info"].rss
-            info = {"pid": pid, "started_unix_seconds": start, "name": name, "rss_bytes": rss,
+            info = {"pid": pid, "started_unix_seconds": start, "name": name, "rss_bytes": rss, "top_rss": pid in biggest,
                     "role": "diagnostics" if own else "steamvr" if steamvr else "vr_application" if active_vr else "top_rss"}
             try:
                 info["uss_bytes"] = process.memory_full_info().uss

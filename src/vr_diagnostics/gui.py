@@ -103,6 +103,7 @@ class CaptureTab(QWidget):
     def start(self):
         try:
             settings = load_settings(self.config)
+            settings.sessions.mkdir(parents=True, exist_ok=True)
             identifier = uuid4().hex
             self.child = subprocess.Popen(
                 [sys.executable, "-m", "vr_diagnostics", "--config", str(self.config),

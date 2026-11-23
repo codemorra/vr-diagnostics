@@ -145,6 +145,7 @@ class Report:
     gpu_devices: list[dict] = field(default_factory=list)
     metrics: dict[str, Distribution] = field(default_factory=dict)
     sources: dict[str, set[bool]] = field(default_factory=lambda: defaultdict(set))
+    coverage: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
     events: Counter = field(default_factory=Counter)
     frame_counts: Counter = field(default_factory=Counter)
     network_counts: Counter = field(default_factory=Counter)
@@ -199,6 +200,7 @@ def event_label(record: dict) -> str:
     if event == "frame_anomaly":
         tags = [label for condition, label in (
             (data.get("over_budget"), "GPU over budget"), (data.get("reprojected"), "reprojected"),
+            (data.get("compositor_cpu_over_budget"), "compositor CPU over budget"),
             (data.get("dropped"), "dropped"), (data.get("mis_presented"), "late"),
         ) if condition]
         return "Frame: " + (", ".join(tags) if tags else "timing spike")
@@ -279,8 +281,11 @@ def analyze(path: Path) -> Report:
         last_event = event
         if event in SOURCE_EVENTS and isinstance(data.get("available"), bool):
             report.sources[event].add(data["available"])
+            if event in {"gpu", "memory", "wireless"}:
+                report.coverage[event]["valid" if data["available"] else "invalid"] += 1
         if event == "source_error":
             report.sources[data["source"]].add(False)
+            report.coverage[data["source"]]["errors"] += 1
         if event == "steamvr" and data.get("available"):
             _remember(report.steam, data)
         if event == "gpu":
@@ -291,7 +296,8 @@ def analyze(path: Path) -> Report:
                 for indicator in data.get("counters", {}):
                     report.events[f"reports mentioning {indicator}"] += 1
         if event == "frames":
-            for name in ("count", "missed_indices", "dropped", "repeated", "reprojection", "late", "over_budget"):
+            for name in ("count", "missed_indices", "dropped", "repeated", "reprojection", "late", "over_budget",
+                         "compositor_cpu_over_budget", "flagged_frames", "detailed_frames"):
                 report.frame_counts[name] += data.get(name, 0)
             duration = data["duration_seconds"]
             if duration > 0:
@@ -381,6 +387,10 @@ def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list]
     stride = max(report.duration / limit, 0.02)
     for row in records(path):
         window = event_window(row, start)
+        observed_only = window is None and row["event"] in {"steamvr_event", "kernel_event"}
+        if observed_only:
+            at = row["elapsed_seconds"]
+            window = at, at
         if window is None:
             continue
         at = window[1]
@@ -393,6 +403,8 @@ def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list]
         event = row["event"]
         if event in DIAGNOSTIC_EVENTS:
             label = event_label(row)
+            if observed_only:
+                label += " (observed time)"
             key = index, event
             if event == "marker" or key not in events:
                 marker_key = (key, at) if event == "marker" else key
