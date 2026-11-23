@@ -84,6 +84,8 @@ def test_analysis_stacks_independent_plots_and_syncs_event_navigation(tmp_path, 
         assert [rect.top() for rect in geometry] == sorted({rect.top() for rect in geometry})
         assert [rect.left() for rect in geometry] == pytest.approx([geometry[0].left()] * 3)
         assert [rect.width() for rect in geometry] == pytest.approx([geometry[0].width()] * 3)
+        assert geometry[-1].bottom() >= 0.9 * analysis.graphics.viewport().height()
+        assert min(plot.getViewBox().height() for plot in analysis.plots[1:]) > 30
         assert [plot.viewRange()[0] for plot in analysis.plots] == [[9.95, 40.05]] * 4
 
         analysis.plots[2].setXRange(20, 25, padding=0)

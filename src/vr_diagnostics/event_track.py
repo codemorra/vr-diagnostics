@@ -49,7 +49,6 @@ class EventTrack(pg.PlotItem):
         self.appearances = appearances
         self.menu = None
         self.lanes = defaultdict(list)
-        self.setMaximumHeight(110)
         self.showGrid(x=True, alpha=0.2)
         self.getAxis("left").setWidth(160)
         self.getAxis("left").setTicks([[(i, lane) for i, (lane, _) in enumerate(LANES)]])

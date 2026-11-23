@@ -339,6 +339,8 @@ class AnalysisTab(QWidget):
                 plot.plot(x, y, pen=pg.mkPen(color, width=1.5), symbol="o" if len(x) < 50 else None,
                           symbolSize=4, symbolPen=None, symbolBrush=color, connect="finite")
             self.plots.append(plot)
+        # Limiting the only row shrinks the graphics layout until the next resize.
+        events_track.setMaximumHeight(110)
         self.plots[-1].setLabel("bottom", "Elapsed time (s)")
         for plot in self.plots:
             plot.getViewBox().sigXRangeChanged.connect(self.sync_range)
