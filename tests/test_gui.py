@@ -170,3 +170,167 @@ def test_event_track_clicks_select_single_and_overlapping_rows(tmp_path, monkeyp
         assert {point.data() for point in track.spots.points()} == {(0, 1), (2,)}
     finally:
         window.close()
+
+
+def test_recording_dashboard_streaming_modes_and_live_metrics(tmp_path, monkeypatch):
+    pytest.importorskip("pyqtgraph")
+    from PySide6.QtWidgets import QApplication, QGroupBox, QScrollArea
+
+    from vr_diagnostics import gui
+    from vr_diagnostics.session import Session
+
+    class Recorder:
+        exit_code = None
+
+        def __init__(self):
+            self.signals = []
+
+        def poll(self):
+            return self.exit_code
+
+        def send_signal(self, sig):
+            self.signals.append(sig)
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    config = tmp_path / "settings.toml"
+    save_settings(config, Settings(session_dir=str(tmp_path)))
+    child = Recorder()
+    monkeypatch.setattr(gui.subprocess, "Popen", lambda *_args, **_kwargs: child)
+    capture = gui.CaptureTab(config)
+    capture.resize(520, 260)
+    capture.show()
+    app.processEvents()
+
+    text = lambda field: capture.indicators[field].text()
+    session = None
+    try:
+        assert capture.status.text() == "Idle"
+        assert capture.start_button.isEnabled()
+        assert [box.title() for box in capture.findChildren(QGroupBox)] == [
+            "SteamVR / Streaming", "Rendering", "Network", "Hardware",
+        ]
+        assert capture.findChild(QScrollArea).verticalScrollBar().maximum() > 0
+        capture.start()
+        assert capture.status.text() == "Waiting for SteamVR"
+        assert not capture.stop_button.isEnabled()
+        session = Session(tmp_path, {}, 30, session_id=capture.session_id)
+        steam = {"available": True, "version": "2.18.4", "headset_connected": True,
+                 "runtime_reported_headset_model": "Test headset", "refresh_hz": 120}
+        manual = {"bitrate_mode": "manual", "configured_target_mbps": 30,
+                  "encoded_width_mode": "manual", "configured_encoded_width": 1216}
+        session.write("steamvr", {**steam, "streaming": manual})
+        capture.poll()
+        assert capture.status.text() == "Waiting for SteamVR"
+        assert text("SteamVR version") == "2.18.4"
+        assert text("Headset") == "Test headset"
+        assert text("Bitrate mode") == "Manual"
+        assert text("Configured bitrate") == "30 Mbit/s"
+        assert text("Dynamic target") == "—"
+        assert text("Encoded video size") == "1216 px wide (configured)"
+        assert text("Frame budget") == "8.33 ms"
+        assert session.path.name in capture.session_label.text()
+        assert capture.stop_button.isEnabled() and capture.mark_button.isEnabled()
+        assert not capture.open_button.isEnabled()
+        capture.mark()
+        assert child.signals == [signal.SIGUSR1]
+
+        configured_auto = {**manual, "bitrate_mode": "automatic", "encoded_width_mode": "automatic"}
+        session.write("steamvr", {**steam, "refresh_hz": 90, "streaming": configured_auto})
+        capture.poll()
+        assert text("Bitrate mode") == "Automatic"
+        assert text("Configured bitrate") == "—"
+        assert text("Dynamic target") == "Unavailable"
+        assert text("Encoded video size") == "Unavailable"
+        assert text("Frame budget") == "11.11 ms"
+
+        session.write("steamvr", {**steam, "streaming": {**configured_auto, "dynamic_target_mbps": 55}})
+        session.write("vr_phase", {"phase": "waiting"})
+        session.write("frame_status", {"available": True})
+        frame = {"consecutive_frames": 60, "duration_seconds": 0.5, "phase": "waiting",
+                 "previous_frame_scanouts": 3, "extra_presentations": 7, "flagged_frames": 2,
+                 "metrics": {"gpu_ms": {"latest": 2.5, "max": 20}}}
+        session.write("frames", frame)
+        session.write("frame_anomaly", {"gpu_ms": 20})
+        capture.poll()
+        assert capture.status.text() == "Recording"
+        app.processEvents()
+        assert capture.info.height() >= capture.info.fontMetrics().height()
+        dashboard_top = capture.findChild(QScrollArea).y()
+        assert text("Dynamic target") == "55.0 Mbit/s"
+        assert text("Compositor FPS") == "120.0"
+        assert text("Current GPU frame time") == "2.50 ms"
+        assert text("Frame repeats") == "3"
+        assert text("Frame anomalies") == "2"
+        assert text("Counter scope") == "Initializing / waiting"
+
+        session.write("vr_phase", {"phase": "active_streaming"})
+        session.write("frames", {**frame, "phase": "active_streaming", "previous_frame_scanouts": 5,
+                                 "flagged_frames": 1, "metrics": {"gpu_ms": {"latest": 3, "max": 10}}})
+        session.write("network", {"valid": True, "connected": True, "adapter_type": "wireless",
+                                  "tx_mbps": 112.4, "rx_mbps": 1.8})
+        session.write("wireless", {"available": True, "signal_dbm": -52,
+                                   "tx_phy_mbps": 1730, "rx_phy_mbps": 1153})
+        session.write("gpu", {"device": {"reported_model_name": "Test GPU A", "drm_card": "card1"},
+                              "gpu_percent": 33, "video_percent": 66, "vram_used_bytes": 4 * 2**30})
+        session.write("memory", {"ram_used_bytes": 16 * 2**30})
+        capture.poll()
+        capture.poll()
+        assert text("Current GPU frame time") == "3.00 ms"
+        assert text("Peak GPU frame time") == "20.00 ms"
+        assert text("Frame repeats") == "5"
+        assert text("Frame anomalies") == "1"
+        assert text("Counter scope") == "Active Steam Link connection"
+        assert text("Adapter") == "Wireless · Up"
+        assert text("Adapter TX / RX") == "112.4 / 1.8 Mbit/s"
+        assert text("WLAN signal") == "-52 dBm"
+        assert text("WLAN TX / RX PHY") == "1730.0 / 1153.0 Mbit/s"
+        assert text("GPU") == "Test GPU A · card1"
+        assert text("Video engine (combined)") == "66.0%"
+        assert text("Encode / decode") == "—"
+
+        started = capture.started
+        capture.started -= 5
+        capture.poll()
+        assert capture.status.text() == "Waiting for SteamVR"
+        assert text("Current GPU frame time") == text("GPU utilization") == text("Adapter TX / RX") == "—"
+        assert text("Peak GPU frame time") == "20.00 ms"
+        capture.started = started
+
+        session.write("network", {"valid": False, "connected": True, "adapter_type": "ethernet"})
+        session.write("gpu", {"device": {"reported_model_name": "Test GPU B", "drm_card": "card2"},
+                              "encode_percent": 15, "decode_percent": 10})
+        session.write("steamvr", {"available": False})
+        session.write("vr_phase", {"phase": "interrupted"})
+        capture.poll()
+        assert capture.status.text() == "Waiting for SteamVR"
+        assert text("Bitrate mode") == "Unknown"
+        assert text("Current GPU frame time") == "—"
+        assert text("Adapter") == "Ethernet · Up"
+        assert text("WLAN signal") == text("WLAN TX / RX PHY") == "—"
+        assert text("Adapter TX / RX") == "—"
+        assert text("GPU") == "Test GPU B · card2"
+        assert text("Video engine (combined)") == "—"
+        assert text("Encode / decode") == "15.0 / 10.0%"
+
+        capture.stop()
+        assert child.signals[-1] == signal.SIGINT
+        assert not capture.stop_button.isEnabled()
+        session.finish()
+        child.exit_code = 0
+        capture.poll()
+        assert capture.status.text() == "Stopped"
+        assert capture.info.text() == "Saved · Final session values"
+        app.processEvents()
+        assert capture.findChild(QScrollArea).y() == dashboard_top
+        assert text("RAM used") == "16.00 GiB"
+        assert text("Peak GPU frame time") == "20.00 ms"
+        elapsed = capture.elapsed.text()
+        capture.poll()
+        assert capture.elapsed.text() == elapsed
+        assert capture.start_button.isEnabled() and capture.open_button.isEnabled()
+        assert not capture.mark_button.isEnabled()
+    finally:
+        if session is not None:
+            session.close()
+        capture.close()

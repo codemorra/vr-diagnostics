@@ -1,8 +1,10 @@
 """Optional Qt desktop interface for capture, analysis and settings."""
 
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import json
+import math
 from pathlib import Path
 import signal
 import subprocess
@@ -14,7 +16,7 @@ from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
+    QGroupBox, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
     QScrollArea, QSplitter, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 import pyqtgraph as pg
@@ -51,8 +53,42 @@ def _open_session(parent, directory: Path) -> Path | None:
     return Path(filename) if filename else None
 
 
-def _value(value, unit="", divisor=1):
-    return f"{value / divisor:.2f}{unit}" if value is not None else "—"
+def _measured(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _value(value, unit="", divisor=1, digits=2, missing="—"):
+    return f"{value / divisor:.{digits}f}{unit}" if _measured(value) else missing
+
+
+def _pair(first, second, unit, *, digits=1):
+    if not (_measured(first) or _measured(second)):
+        return "—"
+    return f"{_value(first, digits=digits)} / {_value(second, digits=digits)}{unit}"
+
+
+RECORDING_GROUPS = (
+    ("SteamVR / Streaming", ("SteamVR version", "Headset", "VR phase", "Bitrate mode",
+                            "Configured bitrate", "Dynamic target", "Encoded video size", "Refresh rate")),
+    ("Rendering", ("Compositor FPS", "Current GPU frame time", "Frame budget", "Peak GPU frame time",
+                   "Frame repeats", "Frame anomalies", "Counter scope")),
+    ("Network", ("Adapter", "Adapter TX / RX", "WLAN signal", "WLAN TX / RX PHY")),
+    ("Hardware", ("GPU", "GPU utilization", "Video engine (combined)", "Encode / decode", "RAM used", "VRAM used")),
+)
+RECORDING_TOOLTIPS = {
+    "Configured bitrate": "Manual Steam Link target from SteamVR settings.",
+    "Dynamic target": "Runtime target in automatic mode, when supplied by the streaming source.",
+    "Encoded video size": "Steam Link exposes a configured width in manual size mode.",
+    "Frame budget": "1000 ms divided by the refresh rate reported by SteamVR.",
+    "Current GPU frame time": "Latest GPU render time in the most recent compositor sample.",
+    "Peak GPU frame time": "Highest measured GPU render time across the entire recording.",
+    "Frame repeats": "Additional scanouts of the previous image, summed for the indicated phase.",
+    "Frame anomalies": "Frames with timing or presentation flags in this phase, counted once per sampled frame.",
+    "Counter scope": "Counts accumulate separately for each VR phase across this recording.",
+    "Adapter TX / RX": "Total traffic on the monitored adapter.",
+    "Video engine (combined)": "Shared video engine activity reported by the GPU driver.",
+    "Encode / decode": "Separate encoder and decoder utilization when reported by the GPU driver.",
+}
 
 
 class CaptureTab(QWidget):
@@ -61,14 +97,19 @@ class CaptureTab(QWidget):
     def __init__(self, config: Path):
         super().__init__()
         self.config = config
+        self.settings = Settings()
         self.child = None
         self.session_id = None
         self.directory = None
         self.path = None
         self.offset = 0
         self.latest = {}
-        self.failed = set()
+        self.sample_times = {}
+        self.failed_sources = set()
+        self.frame_counts = defaultdict(Counter)
+        self.peak_gpu = None
         self.started = None
+        self.finished_elapsed = None
         self.finishing = False
         outer = QVBoxLayout(self)
         controls = QHBoxLayout()
@@ -78,22 +119,59 @@ class CaptureTab(QWidget):
         self.open_button = _button("Analyze recording", self.open_recording, controls)
         controls.addStretch()
         outer.addLayout(controls)
-        self.info = QLabel("Ready to record")
-        self.info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.info.setWordWrap(True)
-        outer.addWidget(self.info)
-        form = QFormLayout()
-        labels = ("Elapsed time", "SteamVR", "Headset", "VR phase", "Compositor", "Peak GPU render time",
-                  "Compositor FPS", "Adapter", "Adapter TX / RX", "WLAN", "GPU", "Combined video engines",
-                  "Encode / decode", "RAM", "VRAM", "SteamVR logs", "Kernel logs")
-        self.indicators = {name: QLabel("—") for name in labels}
-        for name, widget in self.indicators.items():
-            form.addRow(name, widget)
-        outer.addLayout(form)
-        outer.addStretch()
+
+        status_row = QHBoxLayout()
+        self.status = QLabel()
+        status_font = self.status.font()
+        status_font.setBold(True)
+        self.status.setFont(status_font)
+        status_row.addWidget(self.status)
+        status_row.addStretch()
+        self.elapsed = QLabel()
+        status_row.addWidget(self.elapsed)
+        outer.addLayout(status_row)
+        self.session_label = QLabel()
+        self.info = QLabel()
+        self.info.setMinimumHeight(self.info.fontMetrics().height())
+        for label in (self.session_label, self.info):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            label.setWordWrap(True)
+            outer.addWidget(label)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        dashboard = QWidget()
+        grid = QGridLayout(dashboard)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(8)
+        self.indicators = {}
+        for index, (title, fields) in enumerate(RECORDING_GROUPS):
+            group = QGroupBox(title)
+            form = QFormLayout(group)
+            form.setHorizontalSpacing(12)
+            form.setVerticalSpacing(4)
+            for name in fields:
+                value = QLabel()
+                value.setTextFormat(Qt.TextFormat.PlainText)
+                value.setWordWrap(True)
+                font = value.font()
+                font.setBold(True)
+                value.setFont(font)
+                if name in RECORDING_TOOLTIPS:
+                    value.setToolTip(RECORDING_TOOLTIPS[name])
+                form.addRow(name, value)
+                self.indicators[name] = value
+            grid.addWidget(group, index // 2, index % 2)
+        for column in range(2):
+            grid.setColumnStretch(column, 1)
+        grid.setRowStretch(2, 1)
+        scroll.setWidget(dashboard)
+        outer.addWidget(scroll)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(300)
+        self._display()
         self._controls()
 
     def start(self):
@@ -101,6 +179,7 @@ class CaptureTab(QWidget):
             settings = load_settings(self.config)
             settings.sessions.mkdir(parents=True, exist_ok=True)
             identifier = uuid4().hex
+            started = time.monotonic()
             self.child = subprocess.Popen(
                 [sys.executable, "-m", "vr_diagnostics", "--config", str(self.config),
                  "record", "--output-directory", str(settings.sessions), "--session-id", identifier],
@@ -112,11 +191,17 @@ class CaptureTab(QWidget):
             return
         self.session_id, self.directory = identifier, settings.sessions
         self.path, self.offset = None, 0
+        self.settings = settings
         self.latest.clear()
-        self.failed.clear()
-        self.started = time.monotonic()
+        self.sample_times.clear()
+        self.failed_sources.clear()
+        self.frame_counts.clear()
+        self.peak_gpu = None
+        self.started = started
+        self.finished_elapsed = None
         self.finishing = False
-        self.info.setText(f"Starting recorder (PID {self.child.pid})…")
+        self.info.setText("Starting recorder…")
+        self._display()
         self._controls()
 
     def stop(self):
@@ -141,75 +226,152 @@ class CaptureTab(QWidget):
         self.mark_button.setEnabled(active and self.path is not None and not self.finishing)
         self.open_button.setEnabled(not active and self.path is not None)
 
-    def _read(self):
+    def _read(self) -> bool:
         with self.path.open("rb") as stream:
             stream.seek(self.offset)
             chunk = stream.read(512 * 1024)
         boundary = chunk.rfind(b"\n") + 1
-        for line in chunk[:boundary].splitlines():
-            record = json.loads(line)
-            data, event = record["data"], record["event"]
-            self.latest[event] = data
-            if event == "source_error":
-                self.failed.add(data["source"])
-            elif event == "source_recovered":
-                self.failed.discard(data["source"])
-        self.offset += boundary
+        for line in chunk[:boundary].splitlines(keepends=True):
+            self.offset += len(line)
+            self._ingest(json.loads(line))
+        return bool(boundary and len(chunk) == 512 * 1024)
+
+    def _ingest(self, record):
+        event, data, at = record["event"], record["data"], record["elapsed_seconds"]
+        if event == "frames":
+            phase = data.get("phase", "unknown")
+            totals = self.frame_counts[phase]
+            totals["repeats"] += data.get("previous_frame_scanouts", 0)
+            totals["anomalies"] += data.get("flagged_frames", 0)
+            peak = data.get("metrics", {}).get("gpu_ms", {}).get("max")
+            if _measured(peak) and (self.peak_gpu is None or peak > self.peak_gpu):
+                self.peak_gpu = peak
+            if phase != self.latest.get("vr_phase", {}).get("phase", "unknown"):
+                return
+        elif event == "source_error":
+            source = data["source"]
+            self.failed_sources.add(source)
+            # SteamVR metadata and phase are emitted on change. Hide them until recovery.
+            self.latest.pop("frames" if source == "steamvr" else source, None)
+            if source == "network":
+                self.latest.pop("wireless", None)
+        elif event == "source_recovered":
+            self.failed_sources.discard(data["source"])
+        elif event == "vr_phase" or (event == "frame_status" and not data.get("available")):
+            self.latest.pop("frames", None)
+        elif event == "steamvr" and (not data.get("available") or not data.get("headset_connected")):
+            self.latest.pop("frames", None)
+        elif ((event == "network" and (not data.get("connected") or data.get("adapter_type") != "wireless"))
+              or (event == "network_event" and data.get("kind") in ("adapter_changed", "link_transition", "adapter_unavailable"))):
+            self.latest.pop("wireless", None)
+        self.latest[event] = data
+        self.sample_times[event] = at
 
     def poll(self):
         if self.child is None:
             return
         exit_code = self.child.poll()
+        pending_data = False
         try:
             if self.path is None:
                 self.path = next(self.directory.glob(f"*-{self.session_id}.jsonl"), None)
                 if self.path is not None and not self.finishing:
-                    self.info.setText(f"Recording (PID {self.child.pid}) · {self.path.name}")
+                    self.info.clear()
             if self.path is not None:
-                self._read()
+                pending_data = self._read()
         except (OSError, ValueError, KeyError) as error:
             self.info.setText(f"Live data unavailable: {error}")
-        self._display()
-        if exit_code is not None:
-            if self.path is not None and exit_code == 0:
-                self.info.setText(f"Saved {self.path.name}")
+        if exit_code is not None and not pending_data:
+            self.finished_elapsed = self.sample_times.get("session_ended", self._elapsed())
+            self.child = None
+            if exit_code == 0 and "session_ended" in self.latest:
+                self.info.setText("Saved · Final session values")
             else:
                 self.info.setText(f"Recorder exited with code {exit_code}."
-                                  + (" The partial session can be opened." if self.path else ""))
-            self.child = None
+                                  + (" Displaying partial session values." if self.path else ""))
+        self._display()
         self._controls()
 
+    def _elapsed(self):
+        if self.finished_elapsed is not None:
+            return self.finished_elapsed
+        return time.monotonic() - self.started if self.started is not None else None
+
+    def _sample(self, source, elapsed):
+        key = "frame_interval" if source == "frames" else f"{source}_interval"
+        interval = self.latest.get("session_started", {}).get(key, getattr(self.settings, key))
+        # Batches and hardware measurements have different update intervals.
+        if elapsed is not None and elapsed - self.sample_times.get(source, -math.inf) <= max(1.5, 2.5 * interval):
+            return self.latest.get(source, {})
+        return {}
+
     def _display(self):
-        steam = self.latest.get("steamvr", {}) if "steamvr" not in self.failed else {}
-        frame_state = self.latest.get("frame_status", {}) if "steamvr" not in self.failed else {}
-        frames = self.latest.get("frames", {}) if frame_state.get("available") else {}
-        flux = self.latest.get("network", {}) if "network" not in self.failed else {}
-        gpu = self.latest.get("gpu", {}) if "gpu" not in self.failed else {}
-        memory = self.latest.get("memory", {}) if "memory" not in self.failed else {}
-        wireless = self.latest.get("wireless", {}) if flux.get("connected") else {}
+        elapsed = self._elapsed()
+        steam_failed = "steamvr" in self.failed_sources
+        steam = self.latest.get("steamvr", {}) if not steam_failed else {}
+        if not steam.get("available"):
+            steam = {}
+        phase = "unknown" if steam_failed else self.latest.get("vr_phase", {}).get("phase", "unknown")
+        phase_label = PHASE_NAMES.get(phase, PHASE_NAMES["unknown"])
+        frame_state = self.latest.get("frame_status", {})
+        frames = self._sample("frames", elapsed) if frame_state.get("available") and steam.get("headset_connected") else {}
+        if self.child is not None:
+            state = "Recording" if steam.get("available") and frames else "Waiting for SteamVR"
+        else:
+            state = "Stopped" if self.finished_elapsed is not None else "Idle"
+        self.status.setText(state)
+        self.elapsed.setText(f"Elapsed {elapsed:.1f} s" if elapsed is not None else "Elapsed —")
+        self.session_label.setText(f"Session: {self.path.name}" if self.path else "Session: —")
+        self.session_label.setToolTip(str(self.path) if self.path else "")
+
+        streaming = steam.get("streaming", {})
+        mode = streaming.get("bitrate_mode")
+        manual_target = streaming.get("configured_target_mbps") if mode == "manual" else None
+        dynamic_target = streaming.get("dynamic_target_mbps") if mode == "automatic" else None
+        width = streaming.get("configured_encoded_width") if streaming.get("encoded_width_mode") == "manual" else None
+        hz = steam.get("refresh_hz")
+        frame_budget = 1000 / hz if _measured(hz) and hz > 0 else None
+        totals = self.frame_counts.get(phase, {})
         duration = frames.get("duration_seconds")
-        last_gpu = frames.get("metrics", {}).get("gpu_ms", {})
+        flux = self._sample("network", elapsed)
+        wireless = self._sample("wireless", elapsed) if flux.get("adapter_type") == "wireless" and flux.get("connected") else {}
+        rates = flux if flux.get("valid") else {}
+        gpu = self._sample("gpu", elapsed)
+        device = gpu.get("device", {})
+        gpu_model = device.get("reported_model_name") or " ".join(
+            part for part in (device.get("vendor"), device.get("model_id")) if part
+        )
+        gpu_label = " · ".join(part for part in (gpu_model, device.get("drm_card") or device.get("pci_address")) if part)
+        memory = self._sample("memory", elapsed)
+        adapter_status = {True: "Up", False: "Down", None: "Unknown"}[flux.get("connected")]
         values = {
-            "Elapsed time": f"{time.monotonic() - self.started:.1f} s",
-            "SteamVR": steam.get("version") or ("Connected" if steam.get("available") else "Waiting"),
-            "Headset": steam.get("runtime_reported_headset_model") or (
-                "Connected" if steam.get("headset_connected") else "Unavailable"),
-            "Compositor": frame_state.get("state", "unavailable").replace("_", " ").capitalize(),
-            "VR phase": PHASE_NAMES.get(self.latest.get("vr_phase", {}).get("phase"), "Activity unknown"),
-            "Peak GPU render time": _value(last_gpu.get("max"), " ms"),
-            "Compositor FPS": _value(frames["consecutive_frames"] / duration if duration else None),
-            "Adapter": " · ".join((flux.get("adapter_type", "Unavailable").capitalize(),
-                                  {True: "up", False: "down", None: "unknown"}[flux.get("connected")])),
-            "Adapter TX / RX": f"{_value(flux.get('tx_mbps'), ' Mbps')} / {_value(flux.get('rx_mbps'), ' Mbps')}",
-            "WLAN": f"{_value(wireless.get('frequency_mhz'), ' MHz')} · {_value(wireless.get('signal_dbm'), ' dBm')}",
-            "GPU": _value(gpu.get("gpu_percent"), "%"),
-            "Combined video engines": _value(gpu.get("video_percent"), "%"),
-            "Encode / decode": f"{_value(gpu.get('encode_percent'), '%')} / {_value(gpu.get('decode_percent'), '%')}",
-            "RAM": _value(memory.get("ram_used_bytes"), " GiB", 2**30),
-            "VRAM": _value(gpu.get("vram_used_bytes"), " GiB", 2**30),
+            "SteamVR version": steam.get("version") or "—",
+            "Headset": steam.get("runtime_reported_headset_model") or "—",
+            "VR phase": phase_label if elapsed is not None else "—",
+            "Bitrate mode": {"manual": "Manual", "automatic": "Automatic"}.get(mode, "Unknown"),
+            "Configured bitrate": _value(manual_target, " Mbit/s", digits=0),
+            "Dynamic target": _value(dynamic_target, " Mbit/s", digits=1,
+                                     missing="Unavailable" if mode == "automatic" else "—"),
+            "Encoded video size": _value(width, " px wide (configured)", digits=0, missing="Unavailable"),
+            "Refresh rate": _value(hz, " Hz"),
+            "Compositor FPS": _value(frames["consecutive_frames"] / duration if duration else None, digits=1),
+            "Current GPU frame time": _value(frames.get("metrics", {}).get("gpu_ms", {}).get("latest"), " ms"),
+            "Frame budget": _value(frame_budget, " ms"),
+            "Peak GPU frame time": _value(self.peak_gpu, " ms"),
+            "Frame repeats": _value(totals.get("repeats"), digits=0),
+            "Frame anomalies": _value(totals.get("anomalies"), digits=0),
+            "Counter scope": phase_label if elapsed is not None else "—",
+            "Adapter": f"{flux['adapter_type'].capitalize()} · {adapter_status}" if flux.get("adapter_type") else "Unavailable",
+            "Adapter TX / RX": _pair(rates.get("tx_mbps"), rates.get("rx_mbps"), " Mbit/s"),
+            "WLAN signal": _value(wireless.get("signal_dbm"), " dBm", digits=0),
+            "WLAN TX / RX PHY": _pair(wireless.get("tx_phy_mbps"), wireless.get("rx_phy_mbps"), " Mbit/s"),
+            "GPU": gpu_label or "—",
+            "GPU utilization": _value(gpu.get("gpu_percent"), "%", digits=1),
+            "Video engine (combined)": _value(gpu.get("video_percent"), "%", digits=1),
+            "Encode / decode": _pair(gpu.get("encode_percent"), gpu.get("decode_percent"), "%"),
+            "RAM used": _value(memory.get("ram_used_bytes"), " GiB", 2**30),
+            "VRAM used": _value(gpu.get("vram_used_bytes"), " GiB", 2**30),
         }
-        for name, key in (("SteamVR logs", "steamvr_logs"), ("Kernel logs", "kernel_logs")):
-            values[name] = "Available" if key not in self.failed and self.latest.get(key, {}).get("available") else "Unavailable"
         for name, value in values.items():
             self.indicators[name].setText(value)
 

@@ -103,6 +103,7 @@ def test_compositor_deduplicates_history_reports_gaps_and_tracks_frame_details()
     assert reprojection["reprojected"]
     assert summary["count"] == 2
     assert summary["metrics"]["gpu_ms"]["max"] == 12
+    assert summary["metrics"]["gpu_ms"]["latest"] == 5
     assert summary["duration_seconds"] == pytest.approx(0.01)
 
 
@@ -379,3 +380,29 @@ def test_gpu_uses_selected_device_and_keeps_combined_vcn_separate(tmp_path, monk
     _, auto = gpu.Graphics("").sample(1)[0]
     assert auto["device"]["drm_card"] == "card1"
     assert "video_percent" not in auto
+
+
+def test_steam_link_reads_changed_settings_with_no_headset(monkeypatch):
+    from types import SimpleNamespace
+
+    from vr_diagnostics.sources.steamvr import runtime_details
+
+    values = {"automaticBandwidth": 0, "targetBandwidth": 30,
+              "automaticStreamFormatWidth": 0, "streamFormatWidth": 1216}
+    system = SimpleNamespace(isTrackedDeviceConnected=lambda _index: False)
+    monkeypatch.setattr(openvr, "VRDriverManager", lambda: SimpleNamespace(
+        getDriverCount=lambda: 1, getDriverName=lambda _: "vrlink",
+    ))
+    monkeypatch.setattr(openvr, "VRSettings", lambda: SimpleNamespace(
+        getBool=lambda _, key: values[key], getInt32=lambda _, key: values[key],
+    ))
+    manual = runtime_details(system)
+    assert manual["headset_connected"] is False
+    assert manual["streaming"]["bitrate_mode"] == "manual"
+    assert manual["streaming"]["configured_target_mbps"] == 30
+    assert manual["streaming"]["configured_encoded_width"] == 1216
+    values["automaticBandwidth"] = values["automaticStreamFormatWidth"] = 1
+    auto = runtime_details(system)["streaming"]
+    assert auto["bitrate_mode"] == "automatic"
+    assert auto["configured_target_mbps"] is None
+    assert auto["configured_encoded_width"] is None

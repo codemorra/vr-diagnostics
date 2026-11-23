@@ -143,7 +143,7 @@ def runtime_details(system) -> dict:
     connected = bool(system.isTrackedDeviceConnected(index))
     metadata = {"runtime_reported_headset_model": None, "hardware_headset_model": None,
                 "headset_connected": connected, "refresh_hz": None,
-                "recommended_eye_size": None, "streaming": {}}
+                "recommended_eye_size": None, "streaming": _streaming_settings()}
     if not connected:
         return metadata
     model = _setting(system.getStringTrackedDeviceProperty, index, openvr.Prop_ModelNumber_String)
@@ -155,18 +155,22 @@ def runtime_details(system) -> dict:
     size = _setting(system.getRecommendedRenderTargetSize)
     if size and all(0 < n < 32768 for n in size):
         metadata["recommended_eye_size"] = list(size)
+    return metadata
+
+
+def _streaming_settings() -> dict:
     drivers = _setting(openvr.VRDriverManager)
     count = _setting(drivers.getDriverCount) if drivers is not None else 0
     if not any(_setting(drivers.getDriverName, i) == "vrlink" for i in range(count or 0)):
-        return metadata
+        return {}
     settings = _setting(openvr.VRSettings)
     if settings is None:
-        return metadata
+        return {}
     automatic = _setting(settings.getBool, "driver_vrlink", "automaticBandwidth")
     automatic_width = _setting(settings.getBool, "driver_vrlink", "automaticStreamFormatWidth")
     bandwidth = _setting(settings.getInt32, "driver_vrlink", "targetBandwidth") if automatic == 0 else None
     width = _setting(settings.getInt32, "driver_vrlink", "streamFormatWidth") if automatic_width == 0 else None
-    metadata["streaming"] = {
+    return {
         "scope": "steam_link_configuration",
         "bitrate_mode": {0: "manual", 1: "automatic"}.get(automatic),
         "configured_target_mbps": bandwidth if bandwidth and bandwidth > 0 else None,
@@ -175,7 +179,6 @@ def runtime_details(system) -> dict:
         "encoded_width_mode": {0: "manual", 1: "automatic"}.get(automatic_width),
         "configured_encoded_width": width if width and width > 0 else None,
     }
-    return metadata
 
 
 def _frame_metrics(frame) -> dict:
@@ -374,6 +377,8 @@ class FrameHistory:
             summaries[name] = {"count": len(values), "sum": round(sum(values), 3), "min": min(values),
                                "max": peak, "max_offset_seconds": peak_at - now,
                                "bins": dict(sorted(bins.items()))}
+        if "gpu_ms" in summaries:
+            summaries["gpu_ms"]["latest"] = frames[-1]["metrics"].get("gpu_ms")
         intervals = [frame["consecutive_seconds"] for frame in frames if frame["consecutive_seconds"]]
         data = {"count": len(frames), "missed_indices": self.gaps, "metrics": summaries,
                 "duration_seconds": sum(intervals), "consecutive_frames": len(intervals),
