@@ -3,11 +3,12 @@
 from collections import Counter
 from datetime import UTC, datetime
 import json
+import math
 import os
 from pathlib import Path
 import time
 from typing import Iterator
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 
 SCHEMA_VERSION = 1
@@ -20,10 +21,10 @@ def utc_timestamp() -> str:
 class Session:
     """Own an exclusive session file and flush each complete event."""
 
-    def __init__(self, directory: Path, metadata: dict, sync_interval: float):
-        self.id = uuid4().hex
-        self.start_time = utc_timestamp()
-        self.start_monotonic = time.monotonic()
+    def __init__(self, directory: Path, metadata: dict, sync_interval: float, *,
+                 session_id: str | None = None, started: tuple[float, str] | None = None):
+        self.id = uuid4().hex if session_id is None else UUID(session_id).hex
+        self.start_monotonic, self.start_time = started or (time.monotonic(), utc_timestamp())
         self.last_sync = self.start_monotonic
         self.sync_interval = sync_interval
         self.counts: Counter[str] = Counter()
@@ -90,6 +91,7 @@ def records(path: Path) -> Iterator[dict]:
                 or not isinstance(record.get("event"), str)
                 or not isinstance(record.get("data"), dict)
                 or type(record.get("elapsed_seconds")) not in (int, float)
+                or not 0 <= record["elapsed_seconds"] < math.inf
                 or not isinstance(record.get("timestamp"), str)
             ):
                 raise ValueError(f"Invalid session record on line {line_number}")
