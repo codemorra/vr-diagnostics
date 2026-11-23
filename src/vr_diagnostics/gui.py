@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 import pyqtgraph as pg
 
-from .analysis import analyze, timeline
+from .analysis import FRAME_KEYS, METRICS, PHASE_NAMES, analyze, timeline
 from .config import Settings, convert_setting, load_settings, save_settings
 from .presentation import render_compare, render_report
 from .sources.gpu import gpus
@@ -87,8 +87,8 @@ class CaptureTab(QWidget):
         self.info.setWordWrap(True)
         outer.addWidget(self.info)
         form = QFormLayout()
-        labels = ("Elapsed time", "SteamVR", "Headset", "Compositor", "Peak GPU frametime",
-                  "Compositor FPS", "Adapter", "Adapter TX / RX", "WLAN", "GPU", "Video engines",
+        labels = ("Elapsed time", "SteamVR", "Headset", "VR phase", "Compositor", "Peak GPU render time",
+                  "Compositor FPS", "Adapter", "Adapter TX / RX", "WLAN", "GPU", "Combined video engines",
                   "Encode / decode", "RAM", "VRAM", "SteamVR logs", "Kernel logs")
         self.indicators = {name: QLabel("—") for name in labels}
         for name, widget in self.indicators.items():
@@ -199,14 +199,15 @@ class CaptureTab(QWidget):
             "Headset": steam.get("runtime_reported_headset_model") or (
                 "Connected" if steam.get("headset_connected") else "Unavailable"),
             "Compositor": frame_state.get("state", "unavailable").replace("_", " ").capitalize(),
-            "Peak GPU frametime": _value(last_gpu.get("max"), " ms"),
+            "VR phase": PHASE_NAMES.get(self.latest.get("vr_phase", {}).get("phase"), "Activity unknown"),
+            "Peak GPU render time": _value(last_gpu.get("max"), " ms"),
             "Compositor FPS": _value(frames["consecutive_frames"] / duration if duration else None),
             "Adapter": " · ".join((flux.get("adapter_type", "Unavailable").capitalize(),
                                   {True: "up", False: "down", None: "unknown"}[flux.get("connected")])),
             "Adapter TX / RX": f"{_value(flux.get('tx_mbps'), ' Mbps')} / {_value(flux.get('rx_mbps'), ' Mbps')}",
             "WLAN": f"{_value(wireless.get('frequency_mhz'), ' MHz')} · {_value(wireless.get('signal_dbm'), ' dBm')}",
             "GPU": _value(gpu.get("gpu_percent"), "%"),
-            "Video engines": _value(gpu.get("video_percent"), "%"),
+            "Combined video engines": _value(gpu.get("video_percent"), "%"),
             "Encode / decode": f"{_value(gpu.get('encode_percent'), '%')} / {_value(gpu.get('decode_percent'), '%')}",
             "RAM": _value(memory.get("ram_used_bytes"), " GiB", 2**30),
             "VRAM": _value(gpu.get("vram_used_bytes"), " GiB", 2**30),
@@ -230,6 +231,7 @@ class AnalysisTab(QWidget):
         self.series = {}
         self.events_data = []
         self.duration = 0
+        self.syncing = False
         self.focus_items = []
         self.plots = []
         outer = QVBoxLayout(self)
@@ -296,11 +298,13 @@ class AnalysisTab(QWidget):
         self.events.clear()
         for start, end, label, event in self.events_data:
             stamp = f"{start:.3f}" if start == end else f"{start:.3f}–{end:.3f}"
+            if label.endswith("(estimated time)"):
+                stamp = f"~{start:.1f}"
             item = QTreeWidgetItem([stamp, label, event.replace("_", " ")])
             item.setData(0, Qt.ItemDataRole.UserRole, (start, end))
             self.events.addTopLevelItem(item)
         self.events.resizeColumnToContents(0)
-        preferred = ["Total GPU frametime (ms)", "Adapter TX (Mbps)", "Video engine utilization (%)",
+        preferred = [FRAME_KEYS["gpu_ms"], "Adapter TX (Mbps)", METRICS["gpu"]["video_percent"][0],
                      "GPU utilization (%)", "RAM used (GiB)", "VRAM used (GiB)"]
         choices = sorted(self.series)
         initial = [name for name in preferred if name in self.series]
@@ -320,7 +324,7 @@ class AnalysisTab(QWidget):
     def draw(self):
         self.graphics.clear()
         self.plots, self.focus_items = [], []
-        events_track = self.graphics.addPlot(row=0)
+        events_track = self.graphics.addPlot(row=0, col=0)
         events_track.setMaximumHeight(110)
         events_track.showGrid(x=True, alpha=0.2)
         events_track.getAxis("left").setWidth(160)
@@ -343,25 +347,45 @@ class AnalysisTab(QWidget):
             events_track.plot([end for _, end in windows], [y] * len(windows), pen=None,
                               symbol="o", symbolPen=None, symbolBrush=color, symbolSize=5)
         self.plots.append(events_track)
-        labels = dict.fromkeys(box.currentData() for box in self.metric_boxes if box.currentData())
+        labels = [box.currentData() for box in self.metric_boxes]
         for index, (label, color) in enumerate(zip(labels, ("#237096", "#158063", "#8e55a0")), 1):
-            plot = self.graphics.addPlot(row=index)
-            plot.setXLink(events_track)
+            plot = self.graphics.addPlot(row=index, col=0)
             plot.getAxis("left").setWidth(160)
-            plot.setLabel("left", label)
+            plot.setLabel("left", label or "No metric")
             plot.showGrid(x=True, y=True, alpha=0.2)
             if self.series.get(label):
                 x, y = zip(*self.series[label])
                 plot.plot(x, y, pen=pg.mkPen(color, width=1.5), symbol="o" if len(x) < 50 else None,
                           symbolSize=4, symbolPen=None, symbolBrush=color, connect="finite")
             self.plots.append(plot)
-        self.plots[-1].setLabel("bottom", "Elapsed time", units="s")
+        self.plots[-1].setLabel("bottom", "Elapsed time (s)")
+        for plot in self.plots:
+            plot.getViewBox().sigXRangeChanged.connect(self.sync_range)
+        for plot in self.plots[:-1]:
+            plot.hideAxis("bottom")
         self.reset_zoom()
         self.focus(self.events.currentItem(), None)
 
+    def sync_range(self, source, interval):
+        if self.syncing:
+            return
+        self.syncing = True
+        try:
+            for plot in self.plots:
+                if plot.getViewBox() is not source:
+                    plot.setXRange(*interval, padding=0)
+        finally:
+            self.syncing = False
+
     def reset_zoom(self):
         if self.plots:
-            self.plots[0].setXRange(0, max(self.duration, 1), padding=0)
+            points = [points for label in (box.currentData() for box in self.metric_boxes)
+                      if (points := self.series.get(label))]
+            intervals = [(values[0][0], values[-1][0]) for values in points]
+            intervals.extend((start, end) for start, end, _, _ in self.events_data)
+            start = min((a for a, _ in intervals), default=0)
+            end = max((b for _, b in intervals), default=max(self.duration, 1))
+            self.sync_range(None, (max(0, start - 0.05), max(end + 0.05, start + 0.2)))
             for plot in self.plots[1:]:
                 plot.enableAutoRange(axis="y")
 
@@ -379,7 +403,7 @@ class AnalysisTab(QWidget):
             )
             plot.addItem(region, ignoreBounds=True)
             self.focus_items.append((plot, region))
-        self.plots[0].setXRange(max(0, start - margin), end + margin, padding=0)
+        self.sync_range(None, (max(0, start - margin), end + margin))
 
 
 class CompareTab(QWidget):
