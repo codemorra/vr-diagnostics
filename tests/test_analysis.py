@@ -49,7 +49,8 @@ def test_report_correlates_explicit_windows_and_ignores_late_source_observation(
     assert "Mean differences" in render_compare(report, report)
     series, events = timeline(session.path, report)
     assert series["Adapter TX (Mbps)"] == [(3, 20)]
-    assert (1.5, 1.5, "Frame: GPU over budget", "frame_anomaly") in events
+    frame = next(event for event in events if event.event == "frame_anomaly")
+    assert (frame.start, frame.end, frame.data["gpu_ms"]) == (1.5, 1.5, 25)
 
 
 def test_frame_statistics_separate_phases_and_plot_missing_samples(tmp_path):
@@ -116,3 +117,24 @@ def test_legacy_session_preserves_peak_and_exposes_unverified_aggregates(tmp_pat
     series, events = timeline(session.path, report)
     assert len(events) == 1
     assert series["OpenVR total render GPU time (ms)"] == [(0.9, 112.327)]
+
+
+def test_timeline_keeps_overlapping_events_and_matches_network_measurements(tmp_path):
+    session = Session(tmp_path, {}, sync_interval=300, started=(0, "2026-01-01T00:00:00+00:00"))
+    sample = {"adapter_type": "wireless", "valid": True, "duration_seconds": 1,
+              "tx_bytes": 100000, "rx_bytes": 100000, "rx_mbps": 1}
+    session.write("network", {**sample, "tx_mbps": 93}, at=1)
+    session.write("network", {**sample, "tx_mbps": 37}, at=2)
+    session.write("network_event", {"kind": "tx_rate_drop", "duration_seconds": 1}, at=2)
+    session.write("network_event", {"kind": "tx_rate_drop", "duration_seconds": 1}, at=3)
+    for frame_index in (11, 12):
+        session.write("frame_anomaly", {"frame_index": frame_index, "previous_frame_scanouts": 1}, at=2)
+    session.close()
+
+    _, events = timeline(session.path, analyze(session.path), limit=1)
+    overlap = [event for event in events if event.end == 2]
+    assert [event.data["frame_index"] for event in overlap if event.event == "frame_anomaly"] == [11, 12]
+    assert overlap[0].data["tx_mbps"] == 37
+    assert overlap[0].data["previous_tx_mbps"] == 93
+    assert "tx_mbps" not in events[-1].data
+    assert "previous_tx_mbps" not in events[-1].data

@@ -21,16 +21,12 @@ import pyqtgraph as pg
 
 from .analysis import FRAME_KEYS, METRICS, PHASE_NAMES, analyze, timeline
 from .config import Settings, convert_setting, load_settings, save_settings
+from .event_display import classify_event, event_time
+from .event_track import EventTrack, LEGEND
 from .presentation import render_compare, render_report
 from .sources.gpu import gpus
 from .sources.network import adapters
 
-
-EVENT_COLORS = {
-    "frame_anomaly": "#c05a21", "frame_gap": "#c05a21", "steamvr_event": "#8e55a0",
-    "kernel_event": "#b13d56", "marker": "#237096", "network_event": "#158063",
-    "memory_event": "#857016", "source_error": "#64748b",
-}
 
 
 def _button(label, action, layout):
@@ -230,6 +226,7 @@ class AnalysisTab(QWidget):
         self.pending = None
         self.series = {}
         self.events_data = []
+        self.event_appearances = []
         self.duration = 0
         self.syncing = False
         self.focus_items = []
@@ -249,18 +246,22 @@ class AnalysisTab(QWidget):
             box.currentIndexChanged.connect(self.draw)
             selectors.addWidget(box)
         outer.addLayout(selectors)
+        legend = QLabel(LEGEND)
+        legend.setWordWrap(True)
+        outer.addWidget(legend)
         self.graphics = pg.GraphicsLayoutWidget()
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.graphics)
-        details = QTabWidget()
+        self.details = QTabWidget()
         self.events = QTreeWidget()
-        self.events.setHeaderLabels(["Time (s)", "Event", "Source"])
+        self.events.setHeaderLabels(["Time (s)", "Event", "Severity", "Source"])
         self.events.setRootIsDecorated(False)
         self.events.currentItemChanged.connect(self.focus)
-        details.addTab(self.events, "Events")
+        self.events.itemClicked.connect(self.reveal_event)
+        self.details.addTab(self.events, "Events")
         self.summary = _text_view()
-        details.addTab(self.summary, "Statistics")
-        split.addWidget(details)
+        self.details.addTab(self.summary, "Statistics")
+        split.addWidget(self.details)
         split.setSizes([480, 230])
         outer.addWidget(split, 1)
         self.timer = QTimer(self)
@@ -296,12 +297,11 @@ class AnalysisTab(QWidget):
         self.name.setText(report.path.name + ("" if report.finished else " · incomplete"))
         self.summary.setPlainText(render_report(report))
         self.events.clear()
-        for start, end, label, event in self.events_data:
-            stamp = f"{start:.3f}" if start == end else f"{start:.3f}–{end:.3f}"
-            if label.endswith("(estimated time)"):
-                stamp = f"~{start:.1f}"
-            item = QTreeWidgetItem([stamp, label, event.replace("_", " ")])
-            item.setData(0, Qt.ItemDataRole.UserRole, (start, end))
+        self.event_appearances = [classify_event(event) for event in self.events_data]
+        for event, appearance in zip(self.events_data, self.event_appearances):
+            source = event.data.get("source") or event.event.replace("_", " ")
+            item = QTreeWidgetItem([event_time(event), appearance.title, appearance.severity, source])
+            item.setData(0, Qt.ItemDataRole.UserRole, (event.start, event.end))
             self.events.addTopLevelItem(item)
         self.events.resizeColumnToContents(0)
         preferred = [FRAME_KEYS["gpu_ms"], "Adapter TX (Mbps)", METRICS["gpu"]["video_percent"][0],
@@ -324,28 +324,9 @@ class AnalysisTab(QWidget):
     def draw(self):
         self.graphics.clear()
         self.plots, self.focus_items = [], []
-        events_track = self.graphics.addPlot(row=0, col=0)
-        events_track.setMaximumHeight(110)
-        events_track.showGrid(x=True, alpha=0.2)
-        events_track.getAxis("left").setWidth(160)
-        categories = (
-            ("Frame", {"frame_anomaly", "frame_gap"}),
-            ("SteamVR / driver", {"steamvr_event", "kernel_event", "source_error"}),
-            ("Network / memory", {"network_event", "memory_event"}),
-            ("Marker", {"marker"}),
-        )
-        events_track.getAxis("left").setTicks([[(i, name) for i, (name, _) in enumerate(categories)]])
-        events_track.setYRange(-0.5, len(categories) - 0.5, padding=0)
-        events_track.setMouseEnabled(y=False)
-        for event, color in EVENT_COLORS.items():
-            y = next(index for index, (_, kinds) in enumerate(categories) if event in kinds)
-            windows = [(begin, end) for begin, end, _, kind in self.events_data if kind == event]
-            if not windows:
-                continue
-            xs = [value for window in windows for value in window]
-            events_track.plot(xs, [y] * len(xs), pen=pg.mkPen(color, width=3), connect="pairs")
-            events_track.plot([end for _, end in windows], [y] * len(windows), pen=None,
-                              symbol="o", symbolPen=None, symbolBrush=color, symbolSize=5)
+        events_track = EventTrack(self.events_data, self.event_appearances)
+        events_track.event_selected.connect(self.select_event)
+        self.graphics.addItem(events_track, row=0, col=0)
         self.plots.append(events_track)
         labels = [box.currentData() for box in self.metric_boxes]
         for index, (label, color) in enumerate(zip(labels, ("#237096", "#158063", "#8e55a0")), 1):
@@ -365,6 +346,7 @@ class AnalysisTab(QWidget):
             plot.hideAxis("bottom")
         self.reset_zoom()
         self.focus(self.events.currentItem(), None)
+        events_track.refresh()
 
     def sync_range(self, source, interval):
         if self.syncing:
@@ -382,28 +364,47 @@ class AnalysisTab(QWidget):
             points = [points for label in (box.currentData() for box in self.metric_boxes)
                       if (points := self.series.get(label))]
             intervals = [(values[0][0], values[-1][0]) for values in points]
-            intervals.extend((start, end) for start, end, _, _ in self.events_data)
+            intervals.extend((event.start, event.end) for event in self.events_data)
             start = min((a for a, _ in intervals), default=0)
             end = max((b for _, b in intervals), default=max(self.duration, 1))
             self.sync_range(None, (max(0, start - 0.05), max(end + 0.05, start + 0.2)))
             for plot in self.plots[1:]:
                 plot.enableAutoRange(axis="y")
 
+    def select_event(self, index):
+        item = self.events.topLevelItem(index)
+        self.details.setCurrentWidget(self.events)
+        self.events.setCurrentItem(item)
+        self.events.scrollToItem(item)
+
     def focus(self, current, _previous):
-        for plot, region in self.focus_items:
-            plot.removeItem(region)
+        for plot, item in self.focus_items:
+            plot.removeItem(item)
         self.focus_items.clear()
         if current is None or not self.plots:
             return
         start, end = current.data(0, Qt.ItemDataRole.UserRole)
-        margin = max(3, (end - start) / 3)
         for plot in self.plots:
-            region = pg.LinearRegionItem(
-                [start, max(end, start + 0.005)], movable=False, brush=(192, 90, 33, 48),
-            )
-            plot.addItem(region, ignoreBounds=True)
-            self.focus_items.append((plot, region))
-        self.sync_range(None, (max(0, start - margin), end + margin))
+            if start == end:
+                item = pg.InfiniteLine(end, pen=pg.mkPen("#247498", width=2), movable=False)
+            else:
+                item = pg.LinearRegionItem([start, end], movable=False, brush=(36, 116, 152, 48))
+                # Keep the event-track symbol clickable even when its interval is selected.
+                item.setZValue(-1)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            plot.addItem(item, ignoreBounds=True)
+            self.focus_items.append((plot, item))
+        self.reveal_event(current)
+
+    def reveal_event(self, current, _column=0):
+        if current is None or not self.plots:
+            return
+        _, end = current.data(0, Qt.ItemDataRole.UserRole)
+        left, right = self.plots[0].viewRange()[0]
+        if not left <= end <= right:
+            span = right - left
+            left = max(0, end - span / 2)
+            self.sync_range(None, (left, left + span))
 
 
 class CompareTab(QWidget):

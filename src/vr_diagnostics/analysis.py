@@ -218,20 +218,6 @@ def event_window(record: dict, started: float | None) -> tuple[float, float] | N
     return at, at
 
 
-def event_label(record: dict) -> str:
-    event, data = record["event"], record["data"]
-    if event == "frame_anomaly":
-        tags = [label for condition, label in (
-            (data.get("over_budget"), "GPU over budget"), (data.get("reprojected"), "reprojected"),
-            (data.get("compositor_cpu_over_budget"), "compositor CPU over budget"),
-            (data.get("previous_frame_scanouts", data.get("dropped")), "previous frame scanned out again"),
-            (data.get("mis_presentations", data.get("mis_presented")), "mis-presented"),
-            (data.get("motion_smoothing"), "motion smoothing"),
-        ) if condition]
-        return "Frame: " + (", ".join(tags) if tags else "timing spike")
-    return data.get("kind", data.get("source", event)).replace("_", " ")
-
-
 def _rate_band(mbps: float) -> str:
     for limit, band in ((10, "0–10"), (50, "10–50"), (100, "50–100"), (200, "100–200")):
         if mbps < limit:
@@ -477,26 +463,39 @@ def _timeline_records(stream):
         yield batch, detailed_peaks
 
 
-def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list]:
-    """Return min/max envelopes and a bounded collection of timed annotations."""
+@dataclass(frozen=True)
+class TimelineEvent:
+    start: float
+    end: float
+    event: str
+    data: dict
+    timing: str | None = None
+
+
+def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list[TimelineEvent]]:
+    """Return downsampled metrics and every validated diagnostic event."""
     buckets = defaultdict(dict)
-    events = {}
+    events = []
     breaks = defaultdict(list)
     present = set()
+    adapter_sample = previous_adapter_sample = None
     start = _source_timestamp(report.started)
     stride = max(report.duration / limit, 0.02)
     stream = _validated_records(records(path), report.header["schema_version"])
     for row, detailed_peaks in _timeline_records(stream):
         window = event_window(row, start)
-        observed_only = window is None and row["event"] in {"steamvr_event", "kernel_event"}
+        observed_only = window is None and row["event"] in DIAGNOSTIC_EVENTS
         if observed_only:
             at = row["elapsed_seconds"]
             window = at, at
         if window is None:
             continue
         at = window[1]
-        index = int(at / stride)
         event, data = row["event"], row["data"]
+        if event == "network":
+            previous_adapter_sample, adapter_sample = adapter_sample, (at, data)
+        elif event == "source_error" and data.get("source") == "network":
+            adapter_sample = previous_adapter_sample = None
         for key, (label, _) in METRICS.get(event, {}).items():
             if label in present and (
                 not _number(data.get(key)) or not data.get("available", True)
@@ -519,18 +518,12 @@ def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list]
             values[bucket] = (min(low, point, key=lambda sample: sample[1]),
                               max(high, point, key=lambda sample: sample[1]))
         if event in DIAGNOSTIC_EVENTS:
-            label = event_label(row)
-            if observed_only:
-                label += " (observed time)"
-            elif event in {"frame_anomaly", "frame_gap"}:
-                if data.get("timing_basis") == "estimated_from_poll":
-                    label += " (estimated time)"
-                elif data.get("timing_basis") == "observed_poll_only":
-                    label += " (observed time)"
-            key = index, event, label
-            if event in {"marker", "steamvr_event", "kernel_event"}:
-                key = key, len(events)
-            events.setdefault(key, (*window, label, event))
+            if event == "network_event" and data.get("kind") == "tx_rate_drop":
+                data = _rate_drop_values(data, at, adapter_sample, previous_adapter_sample)
+            timing = "observed_poll_only" if observed_only else data.get("timing_basis")
+            if timing is None and event in {"frame_anomaly", "frame_gap"}:
+                timing = "estimated_from_poll" if _number(data.get("offset_seconds")) else "observed_poll_only"
+            events.append(TimelineEvent(*window, event, data, timing))
     series = {}
     for name, values in buckets.items():
         points = []
@@ -546,7 +539,23 @@ def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list]
             points.append(point)
             previous = point[0]
         series[name] = points
-    return series, sorted(events.values())
+    return series, sorted(events, key=lambda event: event.end)
+
+
+def _rate_drop_values(data, at, sample, previous):
+    """Attach only measurements that match the network event's sampling interval."""
+    if not sample or sample[0] != at or not sample[1].get("valid"):
+        return data
+    result = data.copy()
+    current = sample[1]
+    if _number(current.get("tx_mbps")):
+        result.setdefault("tx_mbps", current["tx_mbps"])
+    duration = data.get("duration_seconds")
+    if (previous and _number(duration) and math.isclose(at - previous[0], duration, abs_tol=1e-6)
+            and previous[1].get("valid") and _number(previous[1].get("tx_mbps"))
+            and previous[1].get("adapter_type") == current.get("adapter_type")):
+        result.setdefault("previous_tx_mbps", previous[1]["tx_mbps"])
+    return result
 
 
 def _plot_interval(name, header):

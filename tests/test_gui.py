@@ -96,8 +96,75 @@ def test_analysis_stacks_independent_plots_and_syncs_event_navigation(tmp_path, 
         analysis.events.addTopLevelItem(event)
         analysis.events.setCurrentItem(event)
         assert len(analysis.focus_items) == 4
-        assert [plot.viewRange()[0] for plot in analysis.plots] == [[29, 35]] * 4
+        assert [plot.viewRange()[0] for plot in analysis.plots] == [[29.5, 34.5]] * 4
         analysis.reset_zoom()
         assert [plot.viewRange()[0] for plot in analysis.plots] == [[9.95, 40.05]] * 4
+    finally:
+        window.close()
+
+
+def test_event_track_clicks_select_single_and_overlapping_rows(tmp_path, monkeypatch):
+    pytest.importorskip("pyqtgraph")
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    from vr_diagnostics.gui import Window
+    from vr_diagnostics.session import Session
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    session = Session(tmp_path, {}, sync_interval=300, started=(0, "2026-01-01T00:00:00+00:00"))
+    session.write("frame_anomaly", {"frame_index": 1, "previous_frame_scanouts": 1}, at=5)
+    session.write("frame_anomaly", {"frame_index": 2, "previous_frame_scanouts": 2}, at=5)
+    session.write("frame_anomaly", {"frame_index": 3, "gpu_ms": 112.3, "budget_ms": 8.33}, at=5.01)
+    session.write("marker", {}, at=15)
+    session.close()
+    window = Window(tmp_path / "settings.toml")
+    window.show()
+    try:
+        window.open_recording(session.path)
+        analysis = window.analysis
+        wait_for(app, lambda: analysis.pending is None and analysis.events.topLevelItemCount() == 4)
+        track = analysis.plots[0]
+        analysis.sync_range(None, (3, 17))
+        app.processEvents()
+        assert {point.data() for point in track.spots.points()} == {(0, 1, 2), (3,)}
+
+        def click_point(x, y):
+            scene = track.getViewBox().mapViewToScene(QPointF(x, y))
+            point = analysis.graphics.mapFromScene(scene)
+            QTest.mouseMove(analysis.graphics.viewport(), point)
+            QTest.mouseClick(analysis.graphics.viewport(), Qt.MouseButton.LeftButton, pos=point)
+            app.processEvents()
+
+        analysis.details.setCurrentWidget(analysis.summary)
+        click_point(15, 3)
+        assert analysis.details.currentWidget() is analysis.events
+        assert analysis.events.currentItem() == analysis.events.topLevelItem(3)
+        assert len(analysis.focus_items) == 4
+        assert [plot.viewRange()[0] for plot in analysis.plots] == [[3, 17]] * 4
+        assert "Session marker" in track.getViewBox().toolTip()
+
+        click_point(5, 0)
+        assert track.menu is not None and track.menu.isVisible()
+        assert len(track.menu.actions()) == 3
+        assert "3 events in this group" in track.tooltip(5, 0, (0, 1, 2))
+        assert "112.30 ms" in track.menu.actions()[2].toolTip()
+        track.menu.actions()[2].trigger()
+        track.menu.close()
+        item = analysis.events.topLevelItem(2)
+        assert analysis.events.currentItem() == item
+        assert analysis.focus_items[0][1].value() == 5.01
+        assert [plot.viewRange()[0] for plot in analysis.plots] == [[3, 17]] * 4
+
+        analysis.sync_range(None, (12, 14))
+        QTest.mouseClick(analysis.events.viewport(), Qt.MouseButton.LeftButton,
+                         pos=analysis.events.visualItemRect(item).center())
+        for plot in analysis.plots:
+            assert plot.viewRange()[0] == pytest.approx([4.01, 6.01])
+
+        analysis.sync_range(None, (4.98, 5.03))
+        assert {point.data() for point in track.spots.points()} == {(0, 1), (2,)}
     finally:
         window.close()
