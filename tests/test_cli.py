@@ -44,6 +44,57 @@ def test_cli_records_and_marks_a_session(tmp_path):
 
     records = [json.loads(line) for line in paths[0].read_text().splitlines()]
     assert records[0]["event"] == "session_started"
+    assert records[0]["data"]["application_version"] == version("vr-diagnostics")
     assert records[-1]["event"] == "session_ended"
     assert records[-1]["data"]["event_counts"]["marker"] == 1
     assert not any(record["event"] == "source_error" for record in records)
+
+
+def test_cli_report_and_compare_distinguish_reported_values_from_missing_coverage(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from vr_diagnostics.session import Session
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def session(duration, *, drop_count=None):
+        recording = Session(tmp_path, {"steamvr": {"build_id": "1000"},
+                                       "sources": {"steamvr_logs": True}}, sync_interval=300,
+                            started=(0, start.isoformat()))
+
+        def write(event, at, data):
+            recording.write(event, data, at=at, timestamp=(start + timedelta(seconds=at)).isoformat())
+
+        if drop_count is not None:
+            write("steamvr_event", 15, {
+                "kind": "problem_attribution", "report_scope": "reported_window", "window_seconds": 10,
+                "source_timestamp": (start + timedelta(seconds=11)).isoformat(),
+                "causes": {"AudioClientDrop": drop_count},
+            })
+            write("pipewire_audio", 15, {
+                "available": True, "counter_status": "sampled", "xrun_error_delta": 0, "counter_duration_seconds": 5,
+            })
+        else:
+            write("steamvr_event", 15, {"kind": "problem_attribution", "report_scope": "unknown_window",
+                                       "causes": {"NetworkSlow": 10}})
+        write("session_ended", duration, {})
+        recording.close()
+        return recording.path
+
+    a = session(30, drop_count=3)
+    b = session(60)
+    c = session(75, drop_count=2)
+    cli = Path(sys.executable).with_name("vr-diagnostics")
+
+    def run(subcommand, *paths):
+        return subprocess.run([str(cli), subcommand, *map(str, paths)],
+                              capture_output=True, text=True, check=True).stdout
+
+    report = run("report", a)
+    assert "Reports 1 | Reported sum 3 | Max 3 | Mean 3.00 | 18.00 per covered min" in report
+    assert "PipeWire combined XRUN/error increase  0" in report
+    compare = run("compare", a, b)
+    assert "not reported" in next(line for line in compare.splitlines() if "AudioClientDrop" in line)
+    assert "not recorded" in next(line for line in compare.splitlines() if "PipeWire system audio" in line)
+    rates = run("compare", a, c)
+    assert "18.00" in rates and "12.00" in rates

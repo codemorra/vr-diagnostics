@@ -111,6 +111,7 @@ def test_event_track_clicks_select_single_and_overlapping_rows(tmp_path, monkeyp
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
+    from vr_diagnostics.event_track import LANE_INDEX
     from vr_diagnostics.gui import Window
     from vr_diagnostics.session import Session
 
@@ -141,7 +142,7 @@ def test_event_track_clicks_select_single_and_overlapping_rows(tmp_path, monkeyp
             app.processEvents()
 
         analysis.details.setCurrentWidget(analysis.summary)
-        click_point(15, 3)
+        click_point(15, LANE_INDEX["marker"])
         assert analysis.details.currentWidget() is analysis.events
         assert analysis.events.currentItem() == analysis.events.topLevelItem(3)
         assert len(analysis.focus_items) == 4
@@ -334,3 +335,47 @@ def test_recording_dashboard_streaming_modes_and_live_metrics(tmp_path, monkeypa
         if session is not None:
             session.close()
         capture.close()
+
+
+def test_new_audio_diagnostics_metrics_and_event_tooltips_in_analysis(tmp_path, monkeypatch):
+    pytest.importorskip("pyqtgraph")
+    from PySide6.QtWidgets import QApplication
+
+    from vr_diagnostics.diagnostics import PIPEWIRE_XRUNS, attribution_label
+    from vr_diagnostics.event_track import LANE_INDEX
+    from vr_diagnostics.gui import Window
+    from vr_diagnostics.session import Session
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    session = Session(tmp_path, {}, sync_interval=300, started=(0, "2026-01-01T00:00:00+00:00"))
+    session.write("steamvr_logs", {"available": True}, at=0)
+    drop = {"kind": "problem_attribution", "report_scope": "unknown_window",
+            "causes": {"AudioClientDrop": 2}, "source": "vrserver", "sources": ["driver_vrlink", "vrserver"]}
+    session.write("steamvr_event", drop, at=4)
+    session.write("pipewire_audio", {"available": True, "xrun_error_delta": 0, "counter_duration_seconds": 5}, at=5)
+    session.close()
+
+    window = Window(tmp_path / "settings.toml")
+    window.show()
+    try:
+        window.capture._ingest({"event": "steamvr_logs", "data": {"available": True}, "elapsed_seconds": 0})
+        window.capture._ingest({"event": "steamvr_event", "data": drop, "elapsed_seconds": 4})
+        window.capture._display()
+        assert window.capture.indicators["SteamVR diagnostics"].text() == "Logs available · Report received"
+        assert window.capture.indicators["Last AudioClientDrop"].text() == "2 · unknown window"
+        window.open_recording(session.path)
+        analysis = window.analysis
+        wait_for(app, lambda: analysis.pending is None and analysis.events.topLevelItemCount() == 1)
+        label = attribution_label(("AudioClientDrop", "cause", "unknown_window"))
+        assert analysis.metric_boxes[0].findData(label) >= 0
+        assert analysis.metric_boxes[1].findData(PIPEWIRE_XRUNS) >= 0
+        analysis.metric_boxes[0].setCurrentIndex(analysis.metric_boxes[0].findData(label))
+        plot_item, = analysis.plots[1].listDataItems()
+        assert plot_item.opts["pen"] is None
+        assert analysis.plots[0].lanes[LANE_INDEX["pipewire_event"]] == [0]
+        item = analysis.events.topLevelItem(0)
+        assert item.text(3) == "driver_vrlink, vrserver"
+        assert "Cause AudioClientDrop: 2" in item.toolTip(1)
+    finally:
+        window.close()

@@ -7,6 +7,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QMenu
 import pyqtgraph as pg
 
+from .diagnostics import AUDIO_DROP, STEAM_AUDIO_EVENTS, attribution_value
 from .event_display import SEVERITY_ORDER, event_time, event_tooltip
 
 
@@ -14,6 +15,7 @@ LANES = (
     ("Frame", {"frame_anomaly", "frame_gap"}),
     ("SteamVR / driver", {"steamvr_event", "kernel_event", "source_error"}),
     ("Network / memory", {"network_event", "memory_event"}),
+    ("Audio", {"pipewire_event"}),
     ("Marker", {"marker"}),
 )
 LANE_INDEX = {event: index for index, (_, kinds) in enumerate(LANES) for event in kinds}
@@ -56,7 +58,11 @@ class EventTrack(pg.PlotItem):
         self.setMouseEnabled(y=False)
         ranges = defaultdict(list)
         for index, event in enumerate(events):
-            lane = LANE_INDEX[event.event]
+            kind = event.data.get("kind")
+            audio = kind in STEAM_AUDIO_EVENTS or (
+                kind == "problem_attribution" and attribution_value(event.data, AUDIO_DROP)
+            )
+            lane = LANE_INDEX["pipewire_event" if audio else event.event]
             self.lanes[lane].append(index)
             if event.start != event.end:
                 ranges[lane].extend((event.start, event.end))

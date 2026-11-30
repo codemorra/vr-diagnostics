@@ -23,7 +23,8 @@ import pyqtgraph as pg
 
 from .analysis import FRAME_KEYS, METRICS, PHASE_NAMES, analyze, timeline
 from .config import Settings, convert_setting, load_settings, save_settings
-from .event_display import classify_event, event_time
+from .diagnostics import AUDIO_DROP, REPORT_SCOPES, attribution_value, is_discrete_metric, report_scope
+from .event_display import classify_event, event_time, event_tooltip
 from .event_track import EventTrack, LEGEND
 from .presentation import render_compare, render_report
 from .sources.gpu import gpus
@@ -69,7 +70,8 @@ def _pair(first, second, unit, *, digits=1):
 
 RECORDING_GROUPS = (
     ("SteamVR / Streaming", ("SteamVR version", "Headset", "VR phase", "Bitrate mode",
-                            "Configured bitrate", "Dynamic target", "Encoded video size", "Refresh rate")),
+                            "Configured bitrate", "Dynamic target", "Encoded video size", "Refresh rate",
+                            "SteamVR diagnostics", "Last AudioClientDrop")),
     ("Rendering", ("Compositor FPS", "Current GPU frame time", "Frame budget", "Peak GPU frame time",
                    "Frame repeats", "Frame anomalies", "Counter scope")),
     ("Network", ("Adapter", "Adapter TX / RX", "WLAN signal", "WLAN TX / RX PHY")),
@@ -80,6 +82,8 @@ RECORDING_TOOLTIPS = {
     "Dynamic target": "Runtime target in automatic mode, when supplied by the streaming source.",
     "Encoded video size": "Steam Link exposes a configured width in manual size mode.",
     "Frame budget": "1000 ms divided by the refresh rate reported by SteamVR.",
+    "SteamVR diagnostics": "Availability of SteamVR logs and whether this recording has received a report.",
+    "Last AudioClientDrop": "The last report that included this counter, with the scope supplied by SteamVR.",
     "Current GPU frame time": "Latest GPU render time in the most recent compositor sample.",
     "Peak GPU frame time": "Highest measured GPU render time across the entire recording.",
     "Frame repeats": "Additional scanouts of the previous image, summed for the indicated phase.",
@@ -248,6 +252,10 @@ class CaptureTab(QWidget):
                 self.peak_gpu = peak
             if phase != self.latest.get("vr_phase", {}).get("phase", "unknown"):
                 return
+        elif event == "steamvr_event" and data.get("kind") == "problem_attribution":
+            self.latest["problem_attribution"] = data
+            if (value := attribution_value(data, AUDIO_DROP)) is not None:
+                self.latest["audio_drop_report"] = {"value": value, "scope": report_scope(data)}
         elif event == "source_error":
             source = data["source"]
             self.failed_sources.add(source)
@@ -344,7 +352,14 @@ class CaptureTab(QWidget):
         gpu_label = " · ".join(part for part in (gpu_model, device.get("drm_card") or device.get("pci_address")) if part)
         memory = self._sample("memory", elapsed)
         adapter_status = {True: "Up", False: "Down", None: "Unknown"}[flux.get("connected")]
+        log_state = self.latest.get("steamvr_logs", {}).get("available")
+        diagnostic_status = {True: "Logs available", False: "Logs unavailable", None: "—"}[log_state]
+        if self.latest.get("problem_attribution"):
+            diagnostic_status += " · Report received"
+        audio_drop = self.latest.get("audio_drop_report")
         values = {
+            "SteamVR diagnostics": diagnostic_status,
+            "Last AudioClientDrop": f"{audio_drop['value']} · {REPORT_SCOPES[audio_drop['scope']]}" if audio_drop else "—",
             "SteamVR version": steam.get("version") or "—",
             "Headset": steam.get("runtime_reported_headset_model") or "—",
             "VR phase": phase_label if elapsed is not None else "—",
@@ -461,8 +476,12 @@ class AnalysisTab(QWidget):
         self.events.clear()
         self.event_appearances = [classify_event(event) for event in self.events_data]
         for event, appearance in zip(self.events_data, self.event_appearances):
-            source = event.data.get("source") or event.event.replace("_", " ")
+            source = ", ".join(event.data.get("sources", ())) or event.data.get("source")
+            source = source or ("PipeWire" if event.event == "pipewire_event" else event.event.replace("_", " "))
             item = QTreeWidgetItem([event_time(event), appearance.title, appearance.severity, source])
+            tooltip = event_tooltip(event, appearance)
+            for column in range(self.events.columnCount()):
+                item.setToolTip(column, tooltip)
             item.setData(0, Qt.ItemDataRole.UserRole, (event.start, event.end))
             self.events.addTopLevelItem(item)
         self.events.resizeColumnToContents(0)
@@ -498,7 +517,9 @@ class AnalysisTab(QWidget):
             plot.showGrid(x=True, y=True, alpha=0.2)
             if self.series.get(label):
                 x, y = zip(*self.series[label])
-                plot.plot(x, y, pen=pg.mkPen(color, width=1.5), symbol="o" if len(x) < 50 else None,
+                discrete = is_discrete_metric(label)
+                plot.plot(x, y, pen=None if discrete else pg.mkPen(color, width=1.5),
+                          symbol="o" if discrete or len(x) < 50 else None,
                           symbolSize=4, symbolPen=None, symbolBrush=color, connect="finite")
             self.plots.append(plot)
         # Limiting the only row shrinks the graphics layout until the next resize.

@@ -3,6 +3,7 @@
 from collections import Counter
 
 from .analysis import ACTIVE_PHASES, FRAME_KEYS, GIB, METRICS, PHASE_NAMES, Report
+from .diagnostics import AUDIO_DROP, REPORT_SCOPES, attribution_label
 
 
 def _format(value) -> str:
@@ -24,6 +25,78 @@ def _device_text(gpu: dict) -> str:
 
 def _stream_value(runtime: dict, key: str):
     return runtime.get("streaming", {}).get(key)
+
+
+def _source_state(report: Report, source: str) -> str:
+    states = report.sources.get(source)
+    if states == {True}:
+        return "available"
+    if states and True in states:
+        return "intermittent"
+    return "unavailable" if states else "not recorded"
+
+
+def _diagnostic_sections(report: Report) -> list[str]:
+    lines = ["", "SteamVR ProblemAttribution"]
+    lines.append(f"  SteamVR log source {_source_state(report, 'steamvr_logs')}")
+    if report.attribution_scopes:
+        scopes = ", ".join(f"{REPORT_SCOPES[scope]} {count}" for scope, count in sorted(report.attribution_scopes.items()))
+        lines.append(f"  Reports by scope  {scopes}")
+    else:
+        lines.append("  No ProblemAttribution reports recorded.")
+    if report.attribution:
+        lines.append("  Sums, maxima and means describe reported counter values. Session totals are snapshots.")
+        lines.append("  Rates use fully recorded, non-overlapping windows. Missing categories have no samples.")
+        for key, stats in sorted(report.attribution.items()):
+            _, _, scope = key
+            total = str(stats.total) if scope != "steamvr_session_total" else "—"
+            rate = stats.per_minute
+            suffix = f" | {rate:.2f} per covered min" if rate is not None else ""
+            lines.append(f"  {attribution_label(key)}")
+            lines.append(f"    Reports {stats.reports} | Reported sum {total} | Max {stats.maximum} | Mean {stats.mean:.2f}{suffix}")
+            if stats.positive_windows:
+                lines.append("    Positive reports by 10 s timestamp bin  " + _hot_windows(stats.positive_windows))
+        lines.append("  Report bins use the log timestamp when available and the observation time otherwise.")
+    lines.extend(["", "Audio diagnostics", f"  SteamVR logs {_source_state(report, 'steamvr_logs')}"])
+    for label, kind in (
+        ("SteamVR jitter buffer underflow warnings", "audio_jitter_buffer_underflow"),
+        ("SteamVR jitter buffer initialization events", "audio_jitter_buffer_initialized"),
+        ("SteamVR audio stream state changes", "audio_stream_state"),
+        ("PipeWire graph error observations", "pipewire_graph_error"),
+        ("PipeWire active link changes", "pipewire_active_links_changed"),
+    ):
+        if count := report.events.get(kind):
+            lines.append(f"  {label}  {count}")
+    if not any(key[0] == AUDIO_DROP for key in report.attribution):
+        lines.append("  AudioClientDrop counter not recorded.")
+    else:
+        lines.append("  AudioClientDrop values are listed with the SteamVR report counters.")
+    lines.append(f"  PipeWire system audio {_source_state(report, 'pipewire_audio')}")
+    audio = report.audio
+    if audio.graph_samples:
+        lines.append(f"  PipeWire graph snapshots {audio.graph_samples} | Peak audio nodes in error "
+                     f"{audio.peak_nodes_in_error} | Peak audio links in error {audio.peak_links_in_error}")
+    if audio.counter_status:
+        status_labels = {"sampled": "driver counters sampled", "no_measurement": "no active driver counter",
+                         "no_running_audio_nodes": "no running audio nodes", "unavailable": "counter source unavailable"}
+        lines.append("  PipeWire counter polls  " + ", ".join(
+            f"{status_labels.get(status, status)} {count}" for status, count in sorted(audio.counter_status.items())
+        ))
+    if audio.counter_intervals:
+        lines.append(f"  PipeWire combined XRUN/error increase  {audio.counter_increase} | "
+                     f"{audio.counter_intervals} intervals covering {audio.counter_seconds:.2f} s | "
+                     f"{audio.per_minute:.2f} per covered min")
+    else:
+        lines.append("  No comparable PipeWire driver counter intervals.")
+    if audio.error_windows:
+        lines.append("  Audio warning observations by 10 s bin")
+        for kind, windows in sorted(audio.error_windows.items()):
+            lines.append(f"    {kind.replace('_', ' ')}  {_hot_windows(windows)}")
+    return lines
+
+
+def _hot_windows(windows: Counter) -> str:
+    return " | ".join(f"+{start}–{start + 10} s ({count})" for start, count in windows.most_common(3))
 
 
 def render_report(report: Report) -> str:
@@ -63,8 +136,8 @@ def render_report(report: Report) -> str:
         lines.append(f"Selected GPU  {_device_text(gpu)}")
 
     lines.append("\nSources observed")
-    for key, states in sorted(report.sources.items()):
-        state = "available" if states == {True} else "intermittent" if True in states else "unavailable"
+    for key in sorted(report.sources):
+        state = _source_state(report, key)
         counts = report.coverage.get(key)
         coverage = " · " + ", ".join(f"{name} {count}" for name, count in counts.items()) if counts else ""
         lines.append(f"  {key:<18} {state}{coverage}")
@@ -138,6 +211,7 @@ def render_report(report: Report) -> str:
     if report.events:
         lines.append("\nDiagnostic events")
         lines.extend(f"  {name.replace('_', ' '):<36} {count}" for name, count in report.events.most_common())
+    lines.extend(_diagnostic_sections(report))
     if report.biggest_frames:
         lines.append("\nLongest flagged frames")
         for at, frame in report.biggest_frames:
@@ -238,6 +312,41 @@ def render_compare(left: Report, right: Report) -> str:
             a = a_counts[key] * 1000 / a_counts["count"]
             b = b_counts[key] * 1000 / b_counts["count"]
             lines.append(f"  {key.replace('_', ' '):<30} {_format(a):>10}  {_format(b):>10}")
+    lines.append("\nSteamVR ProblemAttribution and audio diagnostics")
+    row("SteamVR log source", _source_state(left, "steamvr_logs"), _source_state(right, "steamvr_logs"))
+    row("PipeWire system audio", _source_state(left, "pipewire_audio"), _source_state(right, "pipewire_audio"))
+    keys = left.attribution.keys() | right.attribution.keys()
+
+    def describe_attribution(stats):
+        return f"{stats.mean:.2f} mean / {stats.reports} reports" if stats else "not reported"
+
+    if keys:
+        lines.append("  SteamVR values use comparable report sections and scopes. Category coverage can differ by build.")
+        if not _same_value(_runtime_series(left, "build_id"), _runtime_series(right, "build_id")):
+            lines.append("  SteamVR build differs or is unknown. Counter definitions may vary.")
+        for key in sorted(keys):
+            a, b = left.attribution.get(key), right.attribution.get(key)
+            a_rate, b_rate = (stats.per_minute if stats else None for stats in (a, b))
+            label = attribution_label(key)
+            if a_rate is not None and b_rate is not None:
+                row(f"  {label} per covered min", _format(a_rate), _format(b_rate))
+            else:
+                row(f"  {label}", describe_attribution(a), describe_attribution(b))
+                if a_rate is not None or b_rate is not None:
+                    row("    Reported value per covered min", _format(a_rate), _format(b_rate))
+    else:
+        lines.append("  No ProblemAttribution counters recorded in either session.")
+    for key, label in (
+        ("stream_reset", "Stream resets"), ("stream_reset_request", "Stream resets from requests"),
+        ("unexpected_video_frame_id", "Frame sequence warnings"),
+        ("audio_jitter_buffer_underflow", "SteamVR audio underflows"),
+    ):
+        a, b = (report.events.get(key) for report in (left, right))
+        if a is not None or b is not None:
+            row(f"  {label} per session min",
+                _format(a * 60 / left.duration) if a is not None and left.duration > 0 else "not observed",
+                _format(b * 60 / right.duration) if b is not None and right.duration > 0 else "not observed")
+    row("  PipeWire XRUN/errors per covered min", _format(left.audio.per_minute), _format(right.audio.per_minute))
     if any(name.startswith("Adapter") for name in left.metrics.keys() | right.metrics.keys()):
         lines.append("Adapter values describe total interface traffic. Session files identify adapter types only.")
     return "\n".join(lines)

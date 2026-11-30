@@ -28,7 +28,9 @@ class SteamEventDuplicates:
         if not source:
             return False
         identity = self._identity(data)
-        strong = ((data.get("kind") == "unexpected_video_frame_id"
+        strong = (data.get("kind") in {"problem_attribution", "audio_jitter_buffer_initialized",
+                                       "audio_jitter_buffer_underflow", "audio_stream_state"}
+                  or (data.get("kind") == "unexpected_video_frame_id"
                    and {"frame_id", "previous_frame_id"} <= data.keys())
                   or (data.get("kind") == "stream_reset" and "reset_counter" in data))
         matches = [

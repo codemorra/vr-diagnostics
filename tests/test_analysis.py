@@ -138,3 +138,94 @@ def test_timeline_keeps_overlapping_events_and_matches_network_measurements(tmp_
     assert overlap[0].data["previous_tx_mbps"] == 93
     assert "tx_mbps" not in events[-1].data
     assert "previous_tx_mbps" not in events[-1].data
+
+
+def test_system_audio_events_keep_polling_interval_and_separate_source(tmp_path):
+    from vr_diagnostics.event_display import classify_event, event_tooltip
+
+    session = Session(tmp_path, {}, sync_interval=300, started=(0, "2026-01-01T00:00:00+00:00"))
+    session.write("pipewire_audio", {"available": True, "counter_status": "sampled"}, at=2)
+    session.write("pipewire_event", {
+        "kind": "pipewire_xrun_error_increase", "count": 4, "driver_nodes": 1, "duration_seconds": 5,
+    }, at=7)
+    session.write("pipewire_audio", {"available": False}, at=12)
+    session.close()
+
+    report = analyze(session.path)
+    assert report.sources["pipewire_audio"] == {True, False}
+    assert report.events["pipewire_xrun_error_increase"] == 1
+    _, events = timeline(session.path, report)
+    event, = events
+    assert (event.start, event.end, event.timing) == (2, 7, "poll_interval")
+    appearance = classify_event(event)
+    assert appearance.severity == "Warning"
+    tooltip = event_tooltip(event, appearance)
+    assert "System audio" in tooltip
+    assert "polling interval" in tooltip
+    assert "XRUN/error count increase: 4" in tooltip
+
+
+def test_attribution_statistics_and_plots_preserve_scope_missing_values_and_time(tmp_path):
+    from vr_diagnostics.diagnostics import FRAME_REPEATS, RESET_REQUESTS, attribution_label
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    session = Session(tmp_path, {}, sync_interval=300, started=(0, start.isoformat()))
+
+    def write(event, at, data):
+        session.write(event, data, at=at, timestamp=(start + timedelta(seconds=at)).isoformat())
+
+    def attribution(at, logged, causes, *, scope="reported_window", duration=None):
+        data = {"kind": "problem_attribution", "report_scope": scope, "causes": causes}
+        if logged is not None:
+            data["source_timestamp"] = (start + timedelta(seconds=logged)).isoformat()
+        if duration is not None:
+            data["window_seconds"] = duration
+        write("steamvr_event", at, data)
+
+    attribution(4, 3, {"Clipped": 8}, duration=5)
+    attribution(16, 15, {"AudioClientDrop": 0, "Overlap": 3}, duration=5)
+    attribution(18, 17, {"Overlap": 2}, duration=5)
+    attribution(21, 20, {"AudioClientDrop": 4}, duration=5)
+    attribution(22, 21, {"AudioClientDrop": 6}, scope="unknown_window")
+    attribution(25, 24, {"AudioClientDrop": 80}, scope="steamvr_session_total")
+    attribution(32, None, {"UnreadTimestamp": 1}, duration=5)
+    write("steamvr_event", 26, {"kind": "stream_reset", "reason": "reset_request",
+                                "source_timestamp": (start + timedelta(seconds=25)).isoformat()})
+    write("frames", 23, {"duration_seconds": 1, "consecutive_frames": 3, "previous_frame_scanouts": 2, "metrics": {}})
+    write("frame_anomaly", 19, {"frame_index": 35, "offset_seconds": 0, "previous_frame_scanouts": 2})
+    write("session_ended", 35, {})
+    session.close()
+
+    report = analyze(session.path)
+    key = ("AudioClientDrop", "cause", "reported_window")
+    stats = report.attribution[key]
+    assert (stats.reports, stats.total, stats.maximum, stats.mean, stats.per_minute) == (2, 4, 4, 2, 24)
+    assert stats.positive_windows == {20: 1}
+    for name in ("Overlap", "Clipped", "UnreadTimestamp"):
+        assert report.attribution[(name, "cause", "reported_window")].per_minute is None
+    assert report.attribution[("AudioClientDrop", "cause", "unknown_window")].total == 6
+    assert report.attribution[("AudioClientDrop", "cause", "steamvr_session_total")].per_minute is None
+    assert report.correlations["SteamVR AudioClientDrop reported window"] == 1
+
+    series, markers = timeline(session.path, report)
+    assert series[attribution_label(key)] == [(15, 0), (20, 4)]
+    assert series[FRAME_REPEATS] == [(23, 2)]
+    assert series[RESET_REQUESTS] == [(25, 1)]
+    visible_reports = [marker for marker in markers if marker.data.get("kind") == "problem_attribution"]
+    assert len(visible_reports) == 1
+    assert (visible_reports[0].start, visible_reports[0].end) == (15, 20)
+
+
+def test_older_attribution_recordings_keep_their_counters_and_missing_audio_sources(tmp_path):
+    from vr_diagnostics.diagnostics import attribution_label
+
+    session = Session(tmp_path, {"schema_version": 2}, sync_interval=300, started=(0, "2026-01-01T00:00:00+00:00"))
+    session.write("steamvr_event", {"kind": "problem_attribution", "counters": {"NetworkSlow": 3}}, at=1)
+    session.close()
+
+    report = analyze(session.path)
+    key = ("NetworkSlow", "counter", "legacy")
+    assert report.attribution[key].mean == 3
+    assert report.attribution[key].per_minute is None
+    assert "PipeWire system audio not recorded" in render_report(report)
+    assert timeline(session.path, report)[0][attribution_label(key)] == [(1, 3)]

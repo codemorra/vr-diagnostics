@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from .analysis import TimelineEvent, _number
+from .diagnostics import REPORT_SCOPES, report_scope
 
 
 @dataclass(frozen=True)
@@ -22,16 +23,26 @@ WARNING_EVENTS = {
     "tx_rate_drop", "adapter_unavailable", "stream_disconnected", "stream_reset", "unexpected_video_frame_id",
     "vulkan_video_error", "encoder_error", "decoder_error", "video_engine_error", "gpu_reset",
     "gpu_hang", "gpu_memory_fault", "gpu_driver_error", "sustained_growth", "source_error",
-    "signal_dbm_changed", "tx_phy_mbps_changed", "rx_phy_mbps_changed",
+    "signal_dbm_changed", "tx_phy_mbps_changed", "rx_phy_mbps_changed", "audio_jitter_buffer_underflow",
+    "pipewire_graph_error", "pipewire_xrun_error_increase",
 }
 INFORMATION_EVENTS = {
     "adapter_available", "adapter_changed", "counter_reset", "link_transition", "stream_reconnected",
     "vrlink_connection_active", "vrlink_connection_inactive", "process_memory_peak",
+    "audio_jitter_buffer_initialized", "audio_stream_state", "pipewire_active_links_changed", "problem_attribution",
 }
 DESCRIPTIONS = {
     "tx_rate_drop": ("Adapter TX rate drop", "The measured transmit rate on the monitored adapter decreased."),
     "sustained_growth": ("Sustained memory growth", "The process memory measurements met the configured growth criteria."),
-    "problem_attribution": ("SteamVR diagnostic counters", "The log reported counters for this observation window."),
+    "problem_attribution": ("SteamVR diagnostic counters", "SteamVR reported aggregated diagnostic values."),
+    "audio_jitter_buffer_underflow": ("SteamVR audio buffer underflow", "SteamVR logged an audio jitter buffer underflow."),
+    "audio_jitter_buffer_initialized": ("SteamVR audio buffer initialized", "SteamVR initialized its audio jitter buffer."),
+    "audio_stream_state": ("SteamVR audio stream state changed", "SteamVR logged a state change in its PipeWire stream."),
+    "pipewire_graph_error": ("System audio graph error", "PipeWire reported audio nodes or links in an error state."),
+    "pipewire_xrun_error_increase": ("System audio XRUN/error increase",
+                                     "The combined PipeWire XRUN and error counter increased for audio drivers."),
+    "pipewire_active_links_changed": ("System audio links changed",
+                                      "PipeWire reported a change in the set of active audio links."),
     "source_error": ("Diagnostic source error", "The collector reported an error while reading a diagnostic source."),
     "unexpected_video_frame_id": ("Unexpected video frame ID", "SteamVR reported a discontinuity in its video frame IDs."),
     "frame_time_discontinuity": ("Frame time discontinuity", "The frame indices advanced across a discontinuity in the runtime clock."),
@@ -114,7 +125,8 @@ def event_time(event: TimelineEvent) -> str:
 
 def event_tooltip(event: TimelineEvent, appearance: EventAppearance) -> str:
     data = event.data
-    timing = {"observed_poll_only": " (observation time)", "estimated_from_poll": " (estimated)"}.get(event.timing, "")
+    timing = {"observed_poll_only": " (observation time)", "estimated_from_poll": " (estimated)",
+              "poll_interval": " (polling interval)"}.get(event.timing, "")
     lines = [appearance.title, f"{event_time(event)} s since session start{timing} · {appearance.severity}",
              appearance.description]
 
@@ -161,6 +173,13 @@ def event_tooltip(event: TimelineEvent, appearance: EventAppearance) -> str:
         metric("After", data.get("after"), unit)
         if isinstance(data.get("connected"), bool):
             lines.append(f"Link: {'up' if data['connected'] else 'down'}")
+    elif event.event == "pipewire_event":
+        for label, key in (
+            ("XRUN/error count increase", "count"), ("Compared audio drivers", "driver_nodes"),
+            ("Audio nodes in error", "nodes"), ("Audio links in error", "links"),
+            ("Activated audio links", "activated"), ("Deactivated audio links", "deactivated"),
+        ):
+            metric(label, data.get(key), digits=0)
     elif event.event == "memory_event":
         for label, key in (("Memory increase", "bytes"), ("Peak memory", "peak_bytes")):
             value = data.get(key)
@@ -172,6 +191,12 @@ def event_tooltip(event: TimelineEvent, appearance: EventAppearance) -> str:
         metric(label, data.get(key), digits=0)
     metric("Measurement interval", data.get("duration_seconds"), "s")
     metric("Counter window", data.get("window_seconds"), "s")
-    for name, value in data.get("counters", {}).items():
-        metric(name, value, digits=0)
+    if data.get("kind") == "problem_attribution":
+        lines.append(f"Report scope: {REPORT_SCOPES[report_scope(data)]}")
+        metric("Reported frames", data.get("reported_frames"), digits=0)
+        for section, label in (("counters", "Counter"), ("outcomes", "Outcome"), ("causes", "Cause")):
+            for name, value in data.get(section, {}).items():
+                metric(f"{label} {name}", value, digits=0)
+    if data.get("kind") == "audio_stream_state":
+        lines.append(f"Stream state: {data.get('stream_role', 'unknown')} → {data.get('state', 'unknown')}")
     return "\n".join(lines)

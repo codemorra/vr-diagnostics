@@ -8,18 +8,12 @@ import re
 import time
 
 from ..steam_events import SteamEventDuplicates
+from .attribution import extend_report, parse_attribution
 from .linux import command
 from .steamvr import discover
 
 
 LOG_NAMES = ("vrserver", "driver_vrlink", "vrcompositor", "vrcompositor-linux")
-INDICATORS = (
-    "NetworkSlow", "ClientRxLoss", "HostRxLoss", "WgpGap", "WgpOutOfOrder",
-    "RetransmitRequested", "Holdoff", "PreDecodeSlow", "DecodeSlow", "AppSlow",
-    "RenderGpuSlow", "DisplayedLate", "DegateSkipped",
-)
-INDICATOR_PATTERN = re.compile(r"\b(" + "|".join(INDICATORS) + r")\s*[:=]\s*(\d{1,12})\b", re.IGNORECASE)
-INDICATOR_NAMES = {name.lower(): name for name in INDICATORS}
 STEAMVR_PATTERNS = {
     "unexpected_video_frame_id": r"\bframe id was not what we expected\b|\bUnexpected video frame id\b",
     "stream_reset": r"\bstream reset\b|\breset(?:ting)? (?:the )?video stream\b",
@@ -29,6 +23,13 @@ STEAMVR_PATTERNS = {
     "stream_disconnected": r"\b(?:stream|client)\b.{0,45}\bdisconnect(?:ed|ion)\b|\blost (?:streaming )?connection\b",
     "stream_reconnected": r"\b(?:stream|client)\b.{0,45}\breconnect(?:ed|ion)\b|\bconnection restored\b",
 }
+AUDIO_JITTER_BUFFER = re.compile(r"^CAudioJitterBuffer (underflow\b|init:)", re.IGNORECASE)
+AUDIO_STREAM_STATE = re.compile(
+    r"^SVLAudioPipewire: (Sink \(input\)|Source \(output\)) stream \(-?\d+\)"
+    r" state changed: (connecting|paused|streaming|unconnected)\s*$",
+    re.IGNORECASE,
+)
+LOG_PREFIX = re.compile(r"^(?:\[(?:Info|Warning|Error|Debug)\]\s*-\s*)?(?:vrlink:\s*)?", re.IGNORECASE)
 KERNEL_PATTERNS = {
     "video_engine_error": r"\b(?:VCN|NVENC|NVDEC|VCE|UVD|video engine)\b.{0,80}\b(?:error|fault|timeout|reset|fail(?:ed|ure))\b",
     "gpu_reset": r"\bGPU (?:has been )?reset\b|\bresetting (?:the )?GPU\b",
@@ -69,7 +70,8 @@ def split_timestamp(line: str) -> tuple[str | None, str]:
         utc = date.astimezone(UTC) if date.tzinfo else _local_utc(date)
     except ValueError:
         utc = None
-    return utc.isoformat() if utc else None, line[match.end():]
+    precision = "microseconds" if re.search(r"[.,]\d", match[0]) else "auto"
+    return utc.isoformat(timespec=precision) if utc else None, line[match.end():]
 
 
 def parse_steam_log(line: str, source: str) -> dict | None:
@@ -80,19 +82,23 @@ def parse_steam_log(line: str, source: str) -> dict | None:
         connection = re.search(r"\bConnection (active|inactive) at \d+(?:\.\d+)?\s*$", message)
         if connection:
             return {**core, "kind": f"vrlink_connection_{connection[1]}"}
-    counters = {INDICATOR_NAMES[name.lower()]: int(value)
-                for name, value in INDICATOR_PATTERN.findall(message)}
-    if counters:
-        result = {**core, "kind": "problem_attribution", "counters": counters}
-        window = re.search(r"\b(?:last|over|window(?:\s*[:=])?)\s+(\d+(?:\.\d+)?)\s*(ms|seconds?|s)\b", message, re.IGNORECASE)
-        if window:
-            seconds = float(window[1]) / (1000 if window[2].lower() == "ms" else 1)
-            if 0 < seconds <= 86400:
-                result["window_seconds"] = seconds
-        return result
+    diagnostic = LOG_PREFIX.sub("", message, count=1)
+    if attribution := parse_attribution(diagnostic):
+        return {**core, **attribution}
+    if audio := AUDIO_JITTER_BUFFER.match(diagnostic):
+        kind = ("audio_jitter_buffer_underflow" if audio[1].lower() == "underflow"
+                else "audio_jitter_buffer_initialized")
+        return {**core, "kind": kind}
+    if stream := AUDIO_STREAM_STATE.fullmatch(diagnostic):
+        return {**core, "kind": "audio_stream_state", "stream_role": stream[1].split()[0].lower(),
+                "state": stream[2].lower()}
     for kind, pattern in STEAMVR_PATTERNS.items():
         if re.search(pattern, message, re.IGNORECASE):
             data = {**core, "kind": kind}
+            if kind == "stream_reset" and re.search(
+                r"\bReset video stream because we had a stream reset request\b", message, re.IGNORECASE
+            ):
+                data["reason"] = "reset_request"
             for key, expression in (
                 ("frame_id", r"\bwgp id\s*\((\d{1,12})\)"),
                 ("previous_frame_id", r"\blast id\s*\((\d{1,12})\)"),
@@ -191,6 +197,10 @@ class SteamLogs:
         self.duplicates = SteamEventDuplicates()
         self.status = None
         self.connection = None
+        self.open_reports = {}
+        self.attribution = SteamEventDuplicates()
+        self.pending_reports = []
+        self.waiting_reports = []
 
     def _tails(self) -> dict:
         if self.directory is None:
@@ -198,20 +208,34 @@ class SteamLogs:
         return {name: Tail(self.directory / f"{name}.txt") for name in LOG_NAMES}
 
     def sample(self, now: float) -> list[tuple[str, dict]]:
+        events = []
         path = discover(self.override).logs
         if path != self.directory:
+            events.extend(self.finish(now))
             self.close()
             self.directory = path
             self.tails = self._tails()
-        events = []
+        ready = self.waiting_reports
+        self.waiting_reports, self.pending_reports = self.pending_reports, []
         for source, tail in self.tails.items():
             try:
                 lines = tail.read()
             except OSError:
                 tail.close()
-                continue
+                lines = []
+            report = self.open_reports.pop(source, None)
             for line in lines:
                 data = parse_steam_log(line, source)
+                if data and data["kind"] == "problem_attribution":
+                    if report and extend_report(report, data):
+                        continue
+                    if report:
+                        self._queue_report(report, now)
+                    report = data
+                    continue
+                if report:
+                    self._queue_report(report, now)
+                    report = None
                 if data is None:
                     continue
                 if data["kind"] in {"vrlink_connection_active", "vrlink_connection_inactive"}:
@@ -219,12 +243,33 @@ class SteamLogs:
                 if self.duplicates.duplicate(data, now):
                     continue
                 events.append(("steamvr_event", data))
+            if report:
+                if lines:
+                    self.open_reports[source] = report
+                else:
+                    self._queue_report(report, now)
+        # A mirrored report can start one poll later and finish on the following poll.
+        events.extend(("steamvr_event", data) for data in ready)
         available = tuple(source for source, tail in self.tails.items() if tail.stream)
         if "driver_vrlink" not in available:
             self.connection = None
         if available != self.status:
             self.status = available
             events.insert(0, ("steamvr_logs", {"available": bool(available), "sources": list(available)}))
+        return events
+
+    def _queue_report(self, report: dict, now: float) -> None:
+        if not self.attribution.duplicate(report, now):
+            self.pending_reports.append(report)
+
+    def finish(self, now: float) -> list[tuple[str, dict]]:
+        """Emit reports already read when a recording stops or the log directory changes."""
+        for report in self.open_reports.values():
+            self._queue_report(report, now)
+        self.open_reports.clear()
+        events = [("steamvr_event", data) for batch in (self.waiting_reports, self.pending_reports) for data in batch]
+        self.waiting_reports.clear()
+        self.pending_reports.clear()
         return events
 
     def close(self):
