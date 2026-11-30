@@ -406,3 +406,89 @@ def test_steam_link_reads_changed_settings_with_no_headset(monkeypatch):
     assert auto["bitrate_mode"] == "automatic"
     assert auto["configured_target_mbps"] is None
     assert auto["configured_encoded_width"] is None
+
+
+def test_problem_attribution_parses_report_scopes_and_counter_syntax():
+    report = parse_steam_log(
+        "2026-01-01T02:00:00+02:00 [Info] - vrlink: [ProblemAttribution last 15 seconds] "
+        "NetworkSlow 2 AudioClientDrop (0) NewCategory=7 Other_Category: 8 "
+        "Missing Invalid=bad Negative=-1 Decimal=2.5 TooLarge=1234567890123 Address=192.0.2.1",
+        "driver_vrlink",
+    )
+    assert report["source_timestamp"] == "2026-01-01T00:00:00+00:00"
+    assert report["report_scope"] == "reported_window"
+    assert report["window_seconds"] == 15
+    assert report["counters"] == {"NetworkSlow": 2, "AudioClientDrop": 0, "NewCategory": 7, "Other_Category": 8}
+
+    total = parse_steam_log("[ProblemAttribution session total]   NotEncoded (40) with: AppSlow 33", "vrserver")
+    assert total["report_scope"] == "steamvr_session_total"
+    assert "window_seconds" not in total
+    assert total["outcome_details"] == {"NotEncoded": {"count": 40, "causes": {"AppSlow": 33}}}
+
+    no_problems = parse_steam_log("[ProblemAttribution] 0 frames, no problems", "vrserver")
+    assert no_problems["reported_frames"] == 0
+    assert no_problems["reported_no_problems"]
+    assert no_problems["report_scope"] == "unknown_window"
+    assert "counters" not in no_problems
+    assert parse_steam_log("[ProblemAttribution] Missing", "vrserver")["counters"] == {}
+    assert parse_steam_log("Unrelated diagnostic NetworkSlow: 5", "vrserver") is None
+
+
+def test_steam_logs_assemble_reports_across_polls_and_handle_rotation(tmp_path, monkeypatch):
+    from vr_diagnostics.sources import logs
+
+    monkeypatch.setattr(logs, "discover", lambda override: Installation(None, tmp_path, None))
+    server, driver = (tmp_path / f"{name}.txt" for name in ("vrserver", "driver_vrlink"))
+    source = SteamLogs("")
+
+    def line(seconds, suffix, mirror=False):
+        prefix = "vrlink: " if mirror else ""
+        return f"Thu Jan  1 2026 00:00:{seconds} [Info] - {prefix}[ProblemAttribution] {suffix}\n"
+
+    def reports(entries):
+        return [data for event, data in entries if event == "steamvr_event"]
+
+    try:
+        server.write_text(line("01.000100", "1347 frames, outcomes: NotEncoded 40"))
+        assert reports(source.sample(2)) == []
+        with server.open("a") as stream:
+            stream.write(line("01.000200", "causes: StreamReset 1 NetworkSlow 137 AudioClientDrop 1"))
+            stream.write(line("01.000300", "NotEncoded (40) with: NetworkSlow 5"))
+        driver.write_text(
+            line("01.000150", "1347 frames, outcomes: NotEncoded 40", mirror=True)
+            + line("01.000250", "causes: StreamReset 1 NetworkSlow 137 AudioClientDrop 1", mirror=True)
+            + line("01.000350", "NotEncoded (40) with: NetworkSlow 5", mirror=True)
+        )
+        assert reports(source.sample(3)) == []
+
+        driver.rename(tmp_path / "driver_vrlink.previous.txt")
+        driver.write_text(line("03.000100", "0 frames, no problems"))
+        entries = source.sample(4) + source.finish(4.1)
+        report, restarted = reports(entries)
+        assert report["kind"] == "problem_attribution"
+        assert report["sources"] == ["driver_vrlink", "vrserver"]
+        assert report["outcomes"] == {"NotEncoded": 40}
+        assert report["causes"] == {"StreamReset": 1, "NetworkSlow": 137, "AudioClientDrop": 1}
+        assert report["outcome_details"] == {"NotEncoded": {"count": 40, "causes": {"NetworkSlow": 5}}}
+        assert restarted["reported_frames"] == 0
+        assert restarted["source"] == "driver_vrlink"
+        assert source.finish(4.2) == []
+    finally:
+        source.close()
+
+
+def test_steam_audio_diagnostics_expose_only_structured_fields():
+    underflow = parse_steam_log(
+        "[Info] - vrlink: CAudioJitterBuffer underflow 1024 65", "vrserver"
+    )
+    assert underflow["kind"] == "audio_jitter_buffer_underflow"
+    assert set(underflow) == {"kind", "source", "source_timestamp", "time_precision_seconds"}
+    setup = parse_steam_log("[Info] - CAudioJitterBuffer init: 48000,1,1,2400", "driver_vrlink")
+    assert setup["kind"] == "audio_jitter_buffer_initialized"
+    transition = parse_steam_log(
+        "[Info] - vrlink: SVLAudioPipewire: Sink (input) stream (104) state changed: paused", "vrserver"
+    )
+    assert transition["kind"] == "audio_stream_state"
+    assert transition["stream_role"] == "sink"
+    assert transition["state"] == "paused"
+    assert "104" not in json.dumps(transition)

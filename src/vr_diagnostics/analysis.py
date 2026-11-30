@@ -345,8 +345,12 @@ def analyze(path: Path) -> Report:
                 report.gpu_sources[metric].add(source)
         if event in DIAGNOSTIC_EVENTS:
             report.events[data.get("kind") or event] += 1
-            if event == "steamvr_event":
-                for indicator in data.get("counters", {}):
+            if event == "steamvr_event" and data.get("kind") == "problem_attribution":
+                indicators = set(data.get("counters", {})) | data.get("outcomes", {}).keys() | data.get("causes", {}).keys()
+                for outcome, detail in data.get("outcome_details", {}).items():
+                    indicators.add(outcome)
+                    indicators.update(detail["causes"])
+                for indicator in sorted(indicators):
                     report.events[f"reports mentioning {indicator}"] += 1
         if event == "frames":
             frame_phase = data.get("phase", "unknown") if schema != 1 else "unknown"

@@ -22,16 +22,20 @@ WARNING_EVENTS = {
     "tx_rate_drop", "adapter_unavailable", "stream_disconnected", "stream_reset", "unexpected_video_frame_id",
     "vulkan_video_error", "encoder_error", "decoder_error", "video_engine_error", "gpu_reset",
     "gpu_hang", "gpu_memory_fault", "gpu_driver_error", "sustained_growth", "source_error",
-    "signal_dbm_changed", "tx_phy_mbps_changed", "rx_phy_mbps_changed",
+    "signal_dbm_changed", "tx_phy_mbps_changed", "rx_phy_mbps_changed", "audio_jitter_buffer_underflow",
 }
 INFORMATION_EVENTS = {
     "adapter_available", "adapter_changed", "counter_reset", "link_transition", "stream_reconnected",
     "vrlink_connection_active", "vrlink_connection_inactive", "process_memory_peak",
+    "audio_jitter_buffer_initialized", "audio_stream_state",
 }
 DESCRIPTIONS = {
     "tx_rate_drop": ("Adapter TX rate drop", "The measured transmit rate on the monitored adapter decreased."),
     "sustained_growth": ("Sustained memory growth", "The process memory measurements met the configured growth criteria."),
-    "problem_attribution": ("SteamVR diagnostic counters", "The log reported counters for this observation window."),
+    "problem_attribution": ("SteamVR diagnostic counters", "SteamVR reported aggregated diagnostic values."),
+    "audio_jitter_buffer_underflow": ("SteamVR audio buffer underflow", "SteamVR logged an audio jitter buffer underflow."),
+    "audio_jitter_buffer_initialized": ("SteamVR audio buffer initialized", "SteamVR initialized its audio jitter buffer."),
+    "audio_stream_state": ("SteamVR audio stream state changed", "SteamVR logged a state change in its PipeWire stream."),
     "source_error": ("Diagnostic source error", "The collector reported an error while reading a diagnostic source."),
     "unexpected_video_frame_id": ("Unexpected video frame ID", "SteamVR reported a discontinuity in its video frame IDs."),
     "frame_time_discontinuity": ("Frame time discontinuity", "The frame indices advanced across a discontinuity in the runtime clock."),

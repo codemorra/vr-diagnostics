@@ -199,6 +199,7 @@ def record(settings: Settings, *, session_id: str | None = None, status: bool = 
                 if task.pending:
                     write(task.collect())
             now = time.monotonic()
+            write(Observation(now, utc_timestamp(), steam_logs.finish(now)))
             write(Observation(now, utc_timestamp(), steam.close(now, emit_status=False)))
             write_markers()
             session.finish()
