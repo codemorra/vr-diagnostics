@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from .analysis import TimelineEvent, _number
+from .diagnostics import REPORT_SCOPES, report_scope
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,7 @@ WARNING_EVENTS = {
 INFORMATION_EVENTS = {
     "adapter_available", "adapter_changed", "counter_reset", "link_transition", "stream_reconnected",
     "vrlink_connection_active", "vrlink_connection_inactive", "process_memory_peak",
-    "audio_jitter_buffer_initialized", "audio_stream_state", "pipewire_active_links_changed",
+    "audio_jitter_buffer_initialized", "audio_stream_state", "pipewire_active_links_changed", "problem_attribution",
 }
 DESCRIPTIONS = {
     "tx_rate_drop": ("Adapter TX rate drop", "The measured transmit rate on the monitored adapter decreased."),
@@ -190,6 +191,12 @@ def event_tooltip(event: TimelineEvent, appearance: EventAppearance) -> str:
         metric(label, data.get(key), digits=0)
     metric("Measurement interval", data.get("duration_seconds"), "s")
     metric("Counter window", data.get("window_seconds"), "s")
-    for name, value in data.get("counters", {}).items():
-        metric(name, value, digits=0)
+    if data.get("kind") == "problem_attribution":
+        lines.append(f"Report scope: {REPORT_SCOPES[report_scope(data)]}")
+        metric("Reported frames", data.get("reported_frames"), digits=0)
+        for section, label in (("counters", "Counter"), ("outcomes", "Outcome"), ("causes", "Cause")):
+            for name, value in data.get(section, {}).items():
+                metric(f"{label} {name}", value, digits=0)
+    if data.get("kind") == "audio_stream_state":
+        lines.append(f"Stream state: {data.get('stream_role', 'unknown')} → {data.get('state', 'unknown')}")
     return "\n".join(lines)

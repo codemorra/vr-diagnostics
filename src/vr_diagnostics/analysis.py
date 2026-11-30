@@ -7,6 +7,11 @@ from datetime import datetime
 import math
 from pathlib import Path
 
+from .diagnostics import (
+    AUDIO_DROP, FRAME_REPEATS, PIPEWIRE_NODE_ERRORS, PIPEWIRE_XRUNS, RESET_REQUESTS,
+    STEAMVR_UNDERFLOWS, AttributionStats, AudioStats, attribution_counters, attribution_label,
+    attribution_value, is_discrete_metric, is_reset_request, report_scope,
+)
 from .session import SCHEMA_VERSION, records
 from .steam_events import SteamEventDuplicates
 
@@ -167,6 +172,9 @@ class Report:
     sources: dict[str, set[bool]] = field(default_factory=lambda: defaultdict(set))
     coverage: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
     events: Counter = field(default_factory=Counter)
+    attribution_scopes: Counter = field(default_factory=Counter)
+    attribution: dict[tuple[str, str, str], AttributionStats] = field(default_factory=dict)
+    audio: AudioStats = field(default_factory=AudioStats)
     frame_counts: Counter = field(default_factory=Counter)
     phase_counts: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
     phase_metrics: dict[str, dict[str, Distribution]] = field(default_factory=lambda: defaultdict(dict))
@@ -220,6 +228,53 @@ def event_window(record: dict, started: float | None) -> tuple[float, float] | N
     return at, at
 
 
+def _reported_attribution_interval(row: dict, started: float | None, window) -> tuple[float, float] | None:
+    data = row["data"]
+    if (row["event"] != "steamvr_event" or data.get("kind") != "problem_attribution"
+            or report_scope(data) != "reported_window"
+            or window is None or data.get("time_precision_seconds", 0) != 0):
+        return None
+    duration = data.get("window_seconds")
+    if not _number(duration) or duration <= 0:
+        return None
+    end = round(_source_timestamp(data["source_timestamp"]) - started, 6)
+    begin = end - duration
+    if begin < 0 or end > row["elapsed_seconds"] + 1e-6:
+        return None
+    return begin, end
+
+
+def _collect_diagnostics(report: Report, row: dict, display_window, report_interval) -> None:
+    event, data = row["event"], row["data"]
+    kind = data.get("kind")
+    at = display_window[1] if display_window is not None else row["elapsed_seconds"]
+    if event == "steamvr_event" and kind == "problem_attribution":
+        report.attribution_scopes[report_scope(data)] += 1
+        for key, value in attribution_counters(data):
+            stats = report.attribution.get(key)
+            if stats is None:
+                stats = report.attribution[key] = AttributionStats()
+            stats.add(value, at, report_interval)
+    if event == "steamvr_event" and is_reset_request(data):
+        report.events["stream_reset_request"] += 1
+    if event == "pipewire_audio" and data.get("available"):
+        if type(nodes := data.get("nodes_in_error")) is int and type(links := data.get("links_in_error")) is int:
+            report.audio.graph_samples += 1
+            report.audio.peak_nodes_in_error = max(report.audio.peak_nodes_in_error, nodes)
+            report.audio.peak_links_in_error = max(report.audio.peak_links_in_error, links)
+        status = data.get("counter_status")
+        if status:
+            report.audio.counter_status[status] += 1
+        value, duration = data.get("xrun_error_delta"), data.get("counter_duration_seconds")
+        if type(value) is int and value >= 0 and _number(duration) and duration > 0:
+            report.audio.add(value, duration)
+    if (event, kind) in {
+        ("steamvr_event", "audio_jitter_buffer_underflow"),
+        ("pipewire_event", "pipewire_graph_error"), ("pipewire_event", "pipewire_xrun_error_increase"),
+    }:
+        report.audio.mark(kind, at)
+
+
 def _rate_band(mbps: float) -> str:
     for limit, band in ((10, "0–10"), (50, "10–50"), (100, "50–100"), (200, "100–200")):
         if mbps < limit:
@@ -244,7 +299,7 @@ def _remember(options: list, value: dict) -> None:
 
 
 def _correlation_ranges(report: Report, record: dict, window: tuple | None,
-                        ranges: dict, previous_gpu: tuple | None) -> tuple | None:
+                        ranges: dict, previous_gpu: tuple | None, report_interval) -> tuple | None:
     event, data, at = record["event"], record["data"], record["elapsed_seconds"]
     kind = data.get("kind")
     if window is not None:
@@ -253,9 +308,15 @@ def _correlation_ranges(report: Report, record: dict, window: tuple | None,
             ("steamvr_event", "encoder_error"), ("steamvr_event", "decoder_error"),
             ("steamvr_event", "vulkan_video_error"), ("network_event", "tx_rate_drop"),
             ("network_event", "link_transition"),
-        ) or event in ("kernel_event", "marker"):
+        ) or event in ("kernel_event", "marker") or kind in {
+            "audio_jitter_buffer_underflow", "pipewire_xrun_error_increase",
+        }:
             start, end = window
             ranges[kind or "marker"].append((max(0, start - 0.25), end + 0.25))
+    if report_interval is not None:
+        for category in (AUDIO_DROP, "DecodeSlow", "NetworkSlow", "ClientRxLoss", "RetransmitRequested"):
+            if attribution_value(data, category):
+                ranges[f"SteamVR {category} reported window"].append(report_interval)
     if event != "gpu":
         return previous_gpu
     same_gpu = previous_gpu and previous_gpu[1].get("device") == data.get("device")
@@ -347,13 +408,6 @@ def analyze(path: Path) -> Report:
                 report.gpu_sources[metric].add(source)
         if event in DIAGNOSTIC_EVENTS:
             report.events[data.get("kind") or event] += 1
-            if event == "steamvr_event" and data.get("kind") == "problem_attribution":
-                indicators = set(data.get("counters", {})) | data.get("outcomes", {}).keys() | data.get("causes", {}).keys()
-                for outcome, detail in data.get("outcome_details", {}).items():
-                    indicators.add(outcome)
-                    indicators.update(detail["causes"])
-                for indicator in sorted(indicators):
-                    report.events[f"reports mentioning {indicator}"] += 1
         if event == "frames":
             frame_phase = data.get("phase", "unknown") if schema != 1 else "unknown"
             phase_counts = report.phase_counts[frame_phase]
@@ -392,7 +446,10 @@ def analyze(path: Path) -> Report:
                             change = ProcessChange(proc.get("name") or str(proc["pid"]), proc["role"], value, value, value)
                             report.process_changes[key] = change
                         change.add(value)
-        previous_gpu = _correlation_ranges(report, row, event_window(row, start), ranges, previous_gpu)
+        window = event_window(row, start)
+        attribution_interval = _reported_attribution_interval(row, start, window)
+        _collect_diagnostics(report, row, window, attribution_interval)
+        previous_gpu = _correlation_ranges(report, row, window, ranges, previous_gpu, attribution_interval)
     report.phase_times[phase] += max(0, report.duration - phase_start)
     report.finished = last_event == "session_ended"
     _analyze_anomalous_frames(path, start, report, ranges)
@@ -427,7 +484,22 @@ def _analyze_anomalous_frames(path: Path, start: float | None, report: Report, r
 def _plot_values(row: dict, window: tuple[float, float], detailed_peaks: set[str]):
     event, data = row["event"], row["data"]
     start, end = window
+    if event == "steamvr_event":
+        if data.get("kind") == "problem_attribution":
+            for key, value in attribution_counters(data):
+                yield attribution_label(key), end, value
+        elif is_reset_request(data):
+            yield RESET_REQUESTS, end, 1
+        elif data.get("kind") == "audio_jitter_buffer_underflow":
+            yield STEAMVR_UNDERFLOWS, end, 1
+    if event == "pipewire_audio" and data.get("available"):
+        for key, label in (("xrun_error_delta", PIPEWIRE_XRUNS), ("nodes_in_error", PIPEWIRE_NODE_ERRORS)):
+            if _number(value := data.get(key)):
+                yield label, end, value
     if event == "frames":
+        repeats = data.get("previous_frame_scanouts", data.get("dropped"))
+        if _number(repeats):
+            yield FRAME_REPEATS, end, repeats
         for key, aggregate in data["metrics"].items():
             if key in FRAME_KEYS and key not in detailed_peaks:
                 offset = aggregate.get("max_offset_seconds")
@@ -479,9 +551,10 @@ class TimelineEvent:
 
 
 def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list[TimelineEvent]]:
-    """Return downsampled metrics and every validated diagnostic event."""
+    """Return downsampled metrics and diagnostic markers for the event track."""
     buckets = defaultdict(dict)
     events = []
+    attribution_markers = {}
     breaks = defaultdict(list)
     present = set()
     adapter_sample = previous_adapter_sample = None
@@ -523,6 +596,8 @@ def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list[
             low, high = values.get(bucket, (point, point))
             values[bucket] = (min(low, point, key=lambda sample: sample[1]),
                               max(high, point, key=lambda sample: sample[1]))
+        if event == "pipewire_audio" and not data.get("available"):
+            breaks[PIPEWIRE_NODE_ERRORS].append(at)
         if event in DIAGNOSTIC_EVENTS:
             if event == "network_event" and data.get("kind") == "tx_rate_drop":
                 data = _rate_drop_values(data, at, adapter_sample, previous_adapter_sample)
@@ -531,14 +606,30 @@ def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list[
                 timing = "poll_interval"
             if timing is None and event in {"frame_anomaly", "frame_gap"}:
                 timing = "estimated_from_poll" if _number(data.get("offset_seconds")) else "observed_poll_only"
-            events.append(TimelineEvent(*window, event, data, timing))
+            marker = TimelineEvent(*window, event, data, timing)
+            if data.get("kind") == "problem_attribution":
+                if report_scope(data) != "steamvr_session_total" and any(
+                    attribution_value(data, category) for category in (AUDIO_DROP, "ClientResetRequest", "StreamReset")
+                ):
+                    # Keep at most one report marker per ten seconds. Prefer a report with a positive audio value.
+                    bucket = int(at // 10)
+                    priority = bool(attribution_value(data, AUDIO_DROP))
+                    if bucket not in attribution_markers or priority > attribution_markers[bucket][0]:
+                        attribution_markers[bucket] = priority, marker
+            elif data.get("kind") != "audio_stream_state" or data.get("state") == "unconnected":
+                events.append(marker)
+    events.extend(marker for _, marker in attribution_markers.values())
     series = {}
     for name, values in buckets.items():
+        ordered = sorted({point for bounds in values.values() for point in bounds})
+        if is_discrete_metric(name):
+            series[name] = ordered
+            continue
         points = []
         previous = None
         interruptions = sorted(breaks[name])
         typical = _plot_interval(name, report.header)
-        for point in sorted({point for bounds in values.values() for point in bounds}):
+        for point in ordered:
             if previous is not None:
                 gap_index = bisect_right(interruptions, previous)
                 broken = gap_index < len(interruptions) and interruptions[gap_index] <= point[0]
@@ -567,6 +658,8 @@ def _rate_drop_values(data, at, sample, previous):
 
 
 def _plot_interval(name, header):
+    if name == PIPEWIRE_NODE_ERRORS:
+        return header.get("pipewire_audio_interval", 5)
     if name in FRAME_KEYS.values() or name.endswith("(FPS)"):
         return max(0.5, header.get("frame_interval", 0.05))
     for source, mapping in METRICS.items():

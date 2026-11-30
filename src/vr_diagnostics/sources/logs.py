@@ -70,7 +70,8 @@ def split_timestamp(line: str) -> tuple[str | None, str]:
         utc = date.astimezone(UTC) if date.tzinfo else _local_utc(date)
     except ValueError:
         utc = None
-    return utc.isoformat() if utc else None, line[match.end():]
+    precision = "microseconds" if re.search(r"[.,]\d", match[0]) else "auto"
+    return utc.isoformat(timespec=precision) if utc else None, line[match.end():]
 
 
 def parse_steam_log(line: str, source: str) -> dict | None:
@@ -94,6 +95,10 @@ def parse_steam_log(line: str, source: str) -> dict | None:
     for kind, pattern in STEAMVR_PATTERNS.items():
         if re.search(pattern, message, re.IGNORECASE):
             data = {**core, "kind": kind}
+            if kind == "stream_reset" and re.search(
+                r"\bReset video stream because we had a stream reset request\b", message, re.IGNORECASE
+            ):
+                data["reason"] = "reset_request"
             for key, expression in (
                 ("frame_id", r"\bwgp id\s*\((\d{1,12})\)"),
                 ("previous_frame_id", r"\blast id\s*\((\d{1,12})\)"),
@@ -195,6 +200,7 @@ class SteamLogs:
         self.open_reports = {}
         self.attribution = SteamEventDuplicates()
         self.pending_reports = []
+        self.waiting_reports = []
 
     def _tails(self) -> dict:
         if self.directory is None:
@@ -209,7 +215,8 @@ class SteamLogs:
             self.close()
             self.directory = path
             self.tails = self._tails()
-        previous_reports, self.pending_reports = self.pending_reports, []
+        ready = self.waiting_reports
+        self.waiting_reports, self.pending_reports = self.pending_reports, []
         for source, tail in self.tails.items():
             try:
                 lines = tail.read()
@@ -241,8 +248,8 @@ class SteamLogs:
                     self.open_reports[source] = report
                 else:
                     self._queue_report(report, now)
-        # Wait one poll so secondary copies can contribute their source before serialization.
-        events.extend(("steamvr_event", data) for data in previous_reports)
+        # A mirrored report can start one poll later and finish on the following poll.
+        events.extend(("steamvr_event", data) for data in ready)
         available = tuple(source for source, tail in self.tails.items() if tail.stream)
         if "driver_vrlink" not in available:
             self.connection = None
@@ -260,7 +267,8 @@ class SteamLogs:
         for report in self.open_reports.values():
             self._queue_report(report, now)
         self.open_reports.clear()
-        events = [("steamvr_event", data) for data in self.pending_reports]
+        events = [("steamvr_event", data) for batch in (self.waiting_reports, self.pending_reports) for data in batch]
+        self.waiting_reports.clear()
         self.pending_reports.clear()
         return events
 

@@ -492,3 +492,24 @@ def test_steam_audio_diagnostics_expose_only_structured_fields():
     assert transition["stream_role"] == "sink"
     assert transition["state"] == "paused"
     assert "104" not in json.dumps(transition)
+
+
+def test_problem_attribution_preserves_sources_when_mirror_finishes_a_poll_later(tmp_path, monkeypatch):
+    from vr_diagnostics.sources import logs
+
+    monkeypatch.setattr(logs, "discover", lambda override: Installation(None, tmp_path, None))
+    source = SteamLogs("")
+    server, driver = (tmp_path / f"{name}.txt" for name in ("vrserver", "driver_vrlink"))
+    row = "2026-01-01T00:00:01.000000Z [ProblemAttribution] causes: NetworkSlow 1\n"
+
+    try:
+        server.write_text(row + "unrelated log line\n")
+        assert not any(event == "steamvr_event" for event, _ in source.sample(2))
+        driver.write_text(row)
+        assert not any(event == "steamvr_event" for event, _ in source.sample(3))
+        report, = [data for event, data in source.sample(4) if event == "steamvr_event"]
+        assert report["sources"] == ["driver_vrlink", "vrserver"]
+        assert report["time_precision_seconds"] == 0
+        assert source.finish(4) == []
+    finally:
+        source.close()
