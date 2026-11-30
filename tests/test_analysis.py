@@ -138,3 +138,28 @@ def test_timeline_keeps_overlapping_events_and_matches_network_measurements(tmp_
     assert overlap[0].data["previous_tx_mbps"] == 93
     assert "tx_mbps" not in events[-1].data
     assert "previous_tx_mbps" not in events[-1].data
+
+
+def test_system_audio_events_keep_polling_interval_and_separate_source(tmp_path):
+    from vr_diagnostics.event_display import classify_event, event_tooltip
+
+    session = Session(tmp_path, {}, sync_interval=300, started=(0, "2026-01-01T00:00:00+00:00"))
+    session.write("pipewire_audio", {"available": True, "counter_status": "sampled"}, at=2)
+    session.write("pipewire_event", {
+        "kind": "pipewire_xrun_error_increase", "count": 4, "driver_nodes": 1, "duration_seconds": 5,
+    }, at=7)
+    session.write("pipewire_audio", {"available": False}, at=12)
+    session.close()
+
+    report = analyze(session.path)
+    assert report.sources["pipewire_audio"] == {True, False}
+    assert report.events["pipewire_xrun_error_increase"] == 1
+    _, events = timeline(session.path, report)
+    event, = events
+    assert (event.start, event.end, event.timing) == (2, 7, "poll_interval")
+    appearance = classify_event(event)
+    assert appearance.severity == "Warning"
+    tooltip = event_tooltip(event, appearance)
+    assert "System audio" in tooltip
+    assert "polling interval" in tooltip
+    assert "XRUN/error count increase: 4" in tooltip

@@ -14,6 +14,7 @@ LANES = (
     ("Frame", {"frame_anomaly", "frame_gap"}),
     ("SteamVR / driver", {"steamvr_event", "kernel_event", "source_error"}),
     ("Network / memory", {"network_event", "memory_event"}),
+    ("System audio", {"pipewire_event"}),
     ("Marker", {"marker"}),
 )
 LANE_INDEX = {event: index for index, (_, kinds) in enumerate(LANES) for event in kinds}

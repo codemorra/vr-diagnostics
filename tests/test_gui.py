@@ -111,6 +111,7 @@ def test_event_track_clicks_select_single_and_overlapping_rows(tmp_path, monkeyp
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
+    from vr_diagnostics.event_track import LANE_INDEX
     from vr_diagnostics.gui import Window
     from vr_diagnostics.session import Session
 
@@ -141,7 +142,7 @@ def test_event_track_clicks_select_single_and_overlapping_rows(tmp_path, monkeyp
             app.processEvents()
 
         analysis.details.setCurrentWidget(analysis.summary)
-        click_point(15, 3)
+        click_point(15, LANE_INDEX["marker"])
         assert analysis.details.currentWidget() is analysis.events
         assert analysis.events.currentItem() == analysis.events.topLevelItem(3)
         assert len(analysis.focus_items) == 4

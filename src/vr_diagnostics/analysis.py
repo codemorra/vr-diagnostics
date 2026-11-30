@@ -40,7 +40,9 @@ METRICS = {
         "swap_used_bytes": ("Swap used (GiB)", GIB),
     },
 }
-SOURCE_EVENTS = {"steamvr", "frame_status", "steamvr_logs", "kernel_logs", "gpu", "network", "wireless", "memory"}
+SOURCE_EVENTS = {
+    "steamvr", "frame_status", "steamvr_logs", "kernel_logs", "gpu", "network", "wireless", "memory", "pipewire_audio",
+}
 PHASE_NAMES = {
     "active_application": "Active VR application",
     "active_streaming": "Active Steam Link connection",
@@ -59,7 +61,7 @@ LEGACY_FRAME_KEYS = {"previous_frame_scanouts": "dropped", "extra_presentations"
 LEGACY_GAP_KINDS = {"compositor_clock_reset": "legacy_history_regression",
                     "frame_index_gap": "legacy_index_discontinuity"}
 DIAGNOSTIC_EVENTS = {"frame_anomaly", "frame_gap", "steamvr_event", "network_event",
-                     "kernel_event", "memory_event", "source_error", "marker"}
+                     "kernel_event", "memory_event", "pipewire_event", "source_error", "marker"}
 
 
 def _number(value) -> bool:
@@ -213,7 +215,7 @@ def event_window(record: dict, started: float | None) -> tuple[float, float] | N
     if event in ("frame_anomaly", "frame_gap"):
         at += data.get("offset_seconds", 0)
         return (at, at) if at >= 0 else None
-    if event in ("network", "network_event"):
+    if event in ("network", "network_event", "pipewire_event"):
         return max(0, at - data.get("duration_seconds", 0)), at
     return at, at
 
@@ -525,6 +527,8 @@ def timeline(path: Path, report: Report, limit: int = 1800) -> tuple[dict, list[
             if event == "network_event" and data.get("kind") == "tx_rate_drop":
                 data = _rate_drop_values(data, at, adapter_sample, previous_adapter_sample)
             timing = "observed_poll_only" if observed_only else data.get("timing_basis")
+            if event == "pipewire_event":
+                timing = "poll_interval"
             if timing is None and event in {"frame_anomaly", "frame_gap"}:
                 timing = "estimated_from_poll" if _number(data.get("offset_seconds")) else "observed_poll_only"
             events.append(TimelineEvent(*window, event, data, timing))

@@ -17,6 +17,7 @@ from typing import Callable
 
 from .config import Settings
 from .session import Session, utc_timestamp
+from .sources.audio import PIPEWIRE_INTERVAL, PipeWireAudio
 from .sources.gpu import Graphics, gpus
 from .sources.logs import KernelLogs, SteamLogs
 from .sources.memory import Memory
@@ -126,6 +127,7 @@ def record(settings: Settings, *, session_id: str | None = None, status: bool = 
             Sampler("steamvr", settings.frame_interval, steam.sample),
             Sampler("steamvr_logs", settings.log_interval, steam_logs.sample),
             Sampler("kernel_logs", settings.log_interval, KernelLogs().sample),
+            Sampler("pipewire_audio", PIPEWIRE_INTERVAL, PipeWireAudio().sample),
             Sampler("network", settings.network_interval, Network(settings).sample),
             Sampler("gpu", settings.gpu_interval, graphics.sample),
             Sampler("memory", settings.memory_interval, Memory(settings, graphics, lambda: steam.scene_pid).sample),
@@ -144,13 +146,14 @@ def record(settings: Settings, *, session_id: str | None = None, status: bool = 
                 "application_version": version("vr-diagnostics"),
                 **{f"{name}_interval": getattr(settings, f"{name}_interval")
                    for name in ("frame", "network", "wireless", "gpu", "memory", "log")},
+                "pipewire_audio_interval": PIPEWIRE_INTERVAL,
                 "system": _system_metadata(),
                 "steamvr": latest.get("steamvr", steam.initial_metadata()),
                 "gpus": [gpu.metadata() for gpu in gpus()],
                 "selected_gpu": latest.get("gpu", {}).get("device"),
                 "sources": {name: bool(latest.get(name, {}).get("available")) for name in
                             ("steamvr", "frame_status", "steamvr_logs", "kernel_logs", "network",
-                             "wireless", "gpu", "memory")},
+                             "wireless", "gpu", "memory", "pipewire_audio")},
             }
             session = Session(settings.sessions, metadata, settings.sync_interval,
                               session_id=session_id, started=started)
