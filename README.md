@@ -8,7 +8,7 @@ I created this project to investigate PC VR streaming issues such as stuttering,
 
 - SteamVR frame timing, compositor activity, and Steam Link settings
 - GPU, video-engine, network, WLAN, RAM, VRAM, and process monitoring
-- SteamVR and kernel log events alongside manual session markers
+- SteamVR ProblemAttribution reports, audio diagnostics, kernel events, and manual session markers
 - JSONL recording, session comparison, and interactive charts in the optional GUI
 
 ## Requirements
@@ -17,7 +17,7 @@ I created this project to investigate PC VR streaming issues such as stuttering,
 - SteamVR for SteamVR-specific measurements
 - A graphical Linux session and the applicable [Qt platform libraries](https://doc.qt.io/qt-6/linux-requirements.html) for the optional PySide6 GUI
 
-Optional system tools add measurements. `iw` provides WLAN link details, `nvidia-smi` provides NVIDIA GPU metrics, `vulkaninfo` identifies Vulkan drivers, and `journalctl` reads kernel events where journal access is permitted.
+Optional system tools add measurements. `iw` provides WLAN link details, `nvidia-smi` provides NVIDIA GPU metrics, `vulkaninfo` identifies Vulkan drivers, and `journalctl` reads kernel events where journal access is permitted. On PipeWire systems, `pw-dump` enables optional system audio diagnostics and `pw-top` adds driver counters.
 
 ## Installation
 
@@ -73,6 +73,9 @@ The Analysis tab offers metrics present in the selected session.
 | GPU temperature (°C)                  | GPU temperature reported by the driver.                                                     |
 | GPU utilization (%)                   | Overall GPU activity reported by the driver.                                                |
 | Memory clock (MHz)                    | GPU memory clock reported by the driver.                                                    |
+| PipeWire: Audio nodes in error        | Number of audio nodes in an error state at the time of a poll.                              |
+| PipeWire: XRUN/error increase per interval | Increase in PipeWire's combined counter across comparable audio drivers.               |
+| Previous-frame scanouts per compositor batch | Additional scanouts of the previous image within each captured compositor batch.     |
 | OpenVR total render GPU time (ms)     | OpenVR timing from GPU work submitted after present through the end of compositor GPU work. |
 | RAM available (GiB)                   | System memory available to applications.                                                    |
 | RAM used (GiB)                        | Total system memory minus available memory.                                                 |
@@ -85,6 +88,16 @@ The Analysis tab offers metrics present in the selected session.
 | WLAN TX PHY (Mbps)                    | Reported wireless transmit link rate.                                                       |
 
 Adapter TX/RX includes all traffic on the selected interface and does not represent the actual SteamVR video bitrate. WLAN PHY reports the wireless link speed, not the actual throughput. Frame repeats indicate compositor-level irregularities and do not necessarily mean packet loss or visible stuttering.
+
+### SteamVR and audio diagnostics
+
+The recorder follows SteamVR text logs, including `vrserver.txt` and `driver_vrlink.txt`. It groups multi-line ProblemAttribution reports and merges matching copies. The Analysis tab adds a `SteamVR: <category>` metric for each reported value, with the report section and scope in the label. Common categories include `NetworkSlow`, `ClientRxLoss`, `RetransmitRequested`, `DecodeSlow`, and `AudioClientDrop`.
+
+Each point is a reported value at the log timestamp when it can be mapped to the recording. Missing categories produce gaps, while a reported zero appears as a point. A timestamp can identify the report without identifying its observation window. Session totals are shown separately from periodic reports. The statistics and CLI compare use per-minute values only for fully recorded, non-overlapping report windows. Category availability and counter definitions can vary by SteamVR build. These counters alone cannot establish packet loss, missed frames, audible dropouts, or cause.
+
+SteamVR logs can expose audio jitter buffer underflows, buffer initialization, stream state changes, and explicit stream reset requests. The Analysis tab shows selected warnings and report markers alongside the synchronized metrics. All captured reports remain in the JSONL file.
+
+On PipeWire systems, the recorder polls audio node and link states every five seconds. When comparable audio driver counters are available, it records increases in PipeWire's combined XRUN/error counter. These observations describe system audio. Polling can miss brief state changes, and the combined counter cannot distinguish XRUNs from other errors or attribute them to SteamVR. Collection requires no root access and stores no audio content, raw log lines, or audio device names.
 
 ## Settings
 
